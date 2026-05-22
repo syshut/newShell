@@ -53,6 +53,7 @@
       }
     },
     {
+      "listen": "127.0.0.1",
       "port": 2013,
       "protocol": "vless",
       "settings": {
