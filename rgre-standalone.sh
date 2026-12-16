@@ -3,7 +3,9 @@ set -Eeuo pipefail
 IFS=$'\n\t'
 umask 077
 
-VERSION="5.1.0"
+VERSION="5.2.0"
+CHANNEL=beta OFFLINE=0 IPV4=0 DIRECT=0 UPDATE_CORE=0
+CURL_FAMILY=()
 PEER_NAME=""
 LOCAL_TCP=0
 XHTTP_HOST=""
@@ -62,7 +64,14 @@ usage() {
   --cf-account-id ID        Cloudflare Account ID（也可使用环境变量）
   --cf-token TOKEN          Cloudflare DNS API Token（推荐交互隐藏输入）
   --rotate-secrets          明确轮换 UUID、X25519 密钥及 Short ID
-  --check-network           仅下载官方依赖做校验，临时文件退出时清理
+  --check-network           检查官方依赖并保留下载缓存（需要 root）
+  --download-only           预下载 GitHub 依赖，不安装
+  --beta | --stable         默认最新测试版，可选正式版
+  --offline                 只从本地缓存获取 GitHub 依赖，APT 和证书仍需联网
+  --ipv4                    内置下载器仅使用 IPv4
+  --official-online         使用官方安装器在线下载，不复用核心包
+  --update-xray             正式部署时显式更新已有 Xray
+  --tmux                    作为首个参数在 tmux 中执行，需已安装 tmux
   --dry-run                 仅在临时目录生成配置和分享链接，不安装或改系统
   --swap-auto               以物理内存的两倍为总 Swap 目标，仅补足差额
   --skip-packages           不自动安装 apt 依赖
@@ -95,6 +104,12 @@ parse_args() {
       --rotate-secrets) ROTATE_SECRETS=1; shift ;;
       --dry-run) DRY_RUN=1; shift ;;
       --swap-auto) SWAP_AUTO=1; shift ;;
+      --beta) CHANNEL=beta; shift ;;
+      --stable) CHANNEL=stable; shift ;;
+      --offline) OFFLINE=1; shift ;;
+      --ipv4) IPV4=1; CURL_FAMILY=(-4); shift ;;
+      --official-online) DIRECT=1; shift ;;
+      --update-xray) UPDATE_CORE=1; shift ;;
       --skip-packages) SKIP_PACKAGES=1; shift ;;
       -y|--yes) ASSUME_YES=1; shift ;;
       -h|--help) usage; exit 0 ;;
@@ -121,7 +136,13 @@ collect_input() {
       A) prompt BACKEND "B 可直连的 A 源站域名或 IPv4（不要填写 CDN）" ;;
       B)
         [[ -z $XHTTP_HOST ]] || die 'B 自动继承 A 的 Host，请删除 --host'
-        if [[ -n $PAIR_FILE ]]; then PAIR=$(<"$PAIR_FILE"); else prompt_secret PAIR '粘贴 A 的单行配对 JSON'; fi
+        if [[ -n $PAIR_FILE ]]; then
+          [[ -f $PAIR_FILE && ! -L $PAIR_FILE ]] || die '配对文件必须是普通文件'
+          if (( ! DRY_RUN )); then
+            [[ $(stat -c '%u:%a' "$PAIR_FILE") =~ ^0:(400|600)$ ]] || die '请将配对文件设为 root 所有，权限 600'
+          fi
+          PAIR=$(<"$PAIR_FILE")
+        else prompt_secret PAIR '粘贴 A 的单行配对 JSON'; fi
         jq -se --argjson preview "$DRY_RUN" 'length==1 and (.[0] | .version==4 and (.bridge|test("^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$")) and (.sid|test("^[0-9a-fA-F]{16}$")) and ((.publicKey|test("^[A-Za-z0-9_-]{43}$")) or ($preview==1 and .publicKey=="DRY_RUN_PUBLIC_KEY")) and (.port|type=="number") and (.backendPort|type=="number") and .preview==$preview and (.uuid|test("^[a-fA-F0-9]{8}(-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}$")))' <<<"$PAIR" >/dev/null || die '无效的配对信息，预览配对只能用于预览'
         BACKEND=$(jq -er .backend <<<"$PAIR"); BACKEND_PORT=$(jq -er .backendPort <<<"$PAIR")
         XHTTP_HOST=$(jq -er 'if has("host") then .host else ("cdn." + .domain) end' <<<"$PAIR")
@@ -219,9 +240,9 @@ dependencies() {
   local -a items=() missing=()
   case "$profile" in
     peer) items=(python3 flock:util-linux) ;;
-    network) items=(curl tar gzip python3 ca:ca-certificates) ;;
+    network) items=(flock:util-linux curl tar gzip python3 ca:ca-certificates) ;;
     preview) items=(jq openssl) ;;
-    full) items=(flock:util-linux mkswap:util-linux swapon:util-linux ss:iproute2
+    full) items=(runuser:util-linux flock:util-linux mkswap:util-linux swapon:util-linux ss:iproute2
       curl tar gzip python3 ca:ca-certificates jq openssl socat unzip crontab:cron) ;;
     *) die "未知依赖组 $profile" ;;
   esac
@@ -326,13 +347,162 @@ check_env() {
 }
 
 download() {
-  curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location \
-    --retry 2 --retry-all-errors --connect-timeout 10 --max-time 180 --output "$2" "$1"
+  curl -q "${CURL_FAMILY[@]}" --proto '=https' --proto-redir '=https' --fail --silent --show-error --location \
+    --retry 5 --retry-all-errors --connect-timeout 15 --max-time 300 --output "$2" "$1"
+}
+
+prepare_artifacts() {
+  python3 -I - "$STAGE" "$CHANNEL" "$OFFLINE" "$IPV4" "$1" <<'RGRE_DOWNLOADS'
+"""Download verified Xray bundles. Never execute downloaded code in this module."""
+import hashlib,json,os,platform,re,shutil,subprocess,sys,tarfile,time,zipfile
+from pathlib import Path
+
+def require(ok, msg):
+    if not ok: raise ValueError(msg)
+
+def sha(p):
+    h=hashlib.sha256()
+    with p.open('rb') as f:
+        for buf in iter(lambda:f.read(1024*1024),b''): h.update(buf)
+    return h.hexdigest()
+
+def log(*args): print(*args,file=sys.stderr,flush=True)
+
+def transfer(urls,path,ipv4,verify,resume=False):
+    part=path.with_suffix(path.suffix+'.part')
+    require(not part.is_symlink(),'invalid partial file')
+    for i in range(6):
+        if i: time.sleep(min(2**i,12))
+        url=urls[i%len(urls)]
+        cmd=['curl','-q','-fsSL','--proto','=https','--proto-redir','=https',
+             '--connect-timeout','15','--max-time','600','--speed-limit','512','--speed-time','60']
+        if ipv4: cmd+=['-4']
+        if resume and part.exists() and part.stat().st_size: cmd+=['-C','-']
+        if 'api.github.com/repos/' in url and '/releases/assets/' in url:
+            cmd+=['-H','Accept: application/octet-stream']
+        log('下载',path.name,i+1,'/6',url.split('/')[2])
+        rc=subprocess.run(cmd+['-o',str(part),url]).returncode
+        if rc==0:
+            try:
+                verify(part)
+                part.replace(path)
+                return
+            except Exception as e:
+                log('校验失败',e)
+        if not resume or rc in (0,22,33,36): part.unlink(missing_ok=True)
+    raise ValueError('下载失败 '+path.name+'，可再次运行以复用缓存')
+
+def archive(p,expected):
+    with tarfile.open(p,'r:gz') as t:
+        files=set()
+        for m in t:
+            require(not m.name.startswith('/') and '..' not in m.name.split('/') and
+                    (m.isfile() or m.isdir()),'unsafe archive member')
+            if m.isfile(): files.add(m.name.partition('/')[2])
+        require(set(expected)<=files,'missing source files')
+
+def corezip(p):
+    with zipfile.ZipFile(p) as z:
+        require(z.testzip() is None and 'xray' in z.namelist(),'损坏的 Xray ZIP')
+        require(all(not n.startswith('/') and '..' not in n.split('/') for n in z.namelist()),'bad path')
+        return set(z.namelist())
+
+def choose(rows,name,beta):
+    if isinstance(rows,dict): rows=[rows]
+    for r in sorted(rows,key=lambda r:r.get('published_at') or '',reverse=True):
+        if r.get('draft') or r.get('prerelease') is not beta: continue
+        for a in r['assets']:
+            if a['name']==name:
+                require(re.fullmatch(r'sha256:[a-f0-9]{64}',a.get('digest') or ''),'缺少官方 SHA256')
+                require(re.fullmatch(r'v?[0-9][A-Za-z0-9._-]*',r['tag_name']),'无效版本')
+                return r['tag_name'],a
+    raise ValueError('本页无匹配发行包')
+
+def private_directory(d):
+    return not d.is_symlink() and d.is_dir() and d.stat().st_uid==0 and not d.stat().st_mode&0o077
+
+def main(stage,channel,offline,ipv4,kind,root=Path('/var/cache/rgre')):
+    stage=Path(stage)
+    arch={'x86_64':'64','aarch64':'arm64-v8a','arm64':'arm64-v8a'}[platform.machine()]
+    cache=root/('v52-'+channel+'-'+arch)
+    for d in (cache.parent,cache):
+        if not offline: d.mkdir(mode=0o700,exist_ok=True)
+        require(private_directory(d),'缓存缺失或权限错误 '+str(d))
+    def fetch(name,urls,verify,digest='',resume=False):
+        p=cache/name
+        stamp=cache/(name+'.sha256')
+        require(not p.is_symlink() and not stamp.is_symlink(),'缓存不允许符号链接')
+        def valid(file):
+            if digest: require(sha(file)==digest,'SHA256 mismatch')
+            verify(file)
+        try:
+            require(p.is_file() and stamp.is_file() and sha(p)==stamp.read_text().strip(),'cache miss')
+            valid(p)
+            log('复用',name)
+        except Exception:
+            require(not offline,'离线文件缺失或校验失败 '+name)
+            transfer(urls,p,ipv4,valid,resume)
+            stamp.write_text(sha(p)+'\n')
+        return p
+    def source(repo,branch,name,expected):
+        p=fetch(name,['https://codeload.github.com/'+repo+'/tar.gz/refs/heads/'+branch,
+          'https://github.com/'+repo+'/archive/refs/heads/'+branch+'.tar.gz'],lambda p:archive(p,expected))
+        shutil.copyfile(p,stage/name)
+    source('XTLS/Xray-install','main','xray-install.tar.gz',['install-release.sh'])
+    if kind=='official': return
+    if kind!='external': source('acmesh-official/acme.sh','master','acme.tar.gz',['acme.sh','dnsapi/dns_cf.sh'])
+    if kind=='acme': return
+    def release(repo,name,beta=False):
+        base='https://api.github.com/repos/'+repo+'/releases'
+        index=repo.split('/')[1]+'.json'
+        if not offline:
+            for page in range(1,6):
+                url=base+('?per_page=20&page='+str(page) if beta else '/latest')
+                tmp=stage/index
+                transfer([url],tmp,ipv4,lambda p:json.loads(p.read_bytes()))
+                rows=json.loads(tmp.read_bytes())
+                try: choose(rows,name,beta)
+                except ValueError as e:
+                    if beta and str(e)=='本页无匹配发行包' and len(rows)==20 and page<5: continue
+                    raise
+                break
+            target=tmp
+        else:
+            target=cache/index
+            require(not target.is_symlink() and sha(target)==(cache/(index+'.sha256')).read_text().strip(),'离线索引校验失败')
+        tag,a=choose(json.loads(target.read_bytes()),name,beta)
+        log(repo,tag,name)
+        digest=a['digest'][7:]
+        urls=['https://github.com/'+repo+'/releases/download/'+tag+'/'+name,base+'/assets/'+str(int(a['id']))]
+        p=fetch(digest+'-'+name,urls,corezip if name.endswith('.zip') else lambda p:require(p.stat().st_size>0,'empty'),digest,True)
+        shutil.copyfile(p,stage/name)
+        if not offline:
+            for filename,blob in [(index,tmp.read_bytes()),(index+'.sha256',(sha(tmp)+'\n').encode())]:
+                new=cache/(filename+'.next')
+                require(not new.is_symlink(),'invalid index')
+                new.write_bytes(blob)
+                new.replace(cache/filename)
+        return tag
+    name='Xray-linux-'+arch+'.zip'
+    tag=release('XTLS/Xray-core',name,channel=='beta')
+    (stage/name).replace(stage/'core.zip')
+    (stage/'version').write_text(tag+'\n')
+    members=corezip(stage/'core.zip')
+    for geo,repo in [('geoip.dat','v2fly/geoip'),('geosite.dat','v2fly/domain-list-community')]:
+        if geo not in members:
+            asset='dlc.dat' if geo=='geosite.dat' else geo
+            release(repo,asset)
+            if asset!=geo: (stage/asset).replace(stage/geo)
+    log('缓存目录',cache)
+
+if __name__=='__main__':
+    try: main(sys.argv[1],sys.argv[2],sys.argv[3]=='1',sys.argv[4]=='1',sys.argv[5])
+    except Exception as e: sys.exit('依赖准备失败：'+str(e))
+RGRE_DOWNLOADS
 }
 
 fetch_xray_installer() {
   local archive="$STAGE/xray-install.tar.gz"
-  download 'https://github.com/XTLS/Xray-install/archive/refs/heads/main.tar.gz' "$archive"
   tar -xOzf "$archive" --wildcards '*/install-release.sh' >"$STAGE/install-release.sh"
   [[ -s "$STAGE/install-release.sh" ]] || die '未找到 Xray 官方安装器'
   bash -n "$STAGE/install-release.sh"
@@ -340,7 +510,6 @@ fetch_xray_installer() {
 
 fetch_acme_source() {
   local archive="$STAGE/acme.tar.gz"
-  download 'https://github.com/acmesh-official/acme.sh/archive/master.tar.gz' "$archive"
   mkdir -p "$STAGE/acme-src"
   tar --no-same-owner --no-same-permissions -xzf "$archive" --strip-components=1 -C "$STAGE/acme-src"
   [[ -s "$STAGE/acme-src/acme.sh" && -s "$STAGE/acme-src/dnsapi/dns_cf.sh" ]] || die 'acme.sh 源码或 dns_cf 插件缺失'
@@ -348,54 +517,22 @@ fetch_acme_source() {
 }
 
 check_network() {
-  local cmd asset url
-  for cmd in curl tar gzip python3; do
-    command -v "$cmd" >/dev/null || die "预检缺少 $cmd，请先安装该依赖"
-  done
   STAGE=$(mktemp -d "${TMPDIR:-/tmp}/rgre-check.XXXXXX")
-  log '1/5 Xray 安装器源码包'
+  prepare_artifacts full
   fetch_xray_installer
-  log '2/5 acme.sh 源码包及 DNS 插件'
   fetch_acme_source
-  log '3/5 GitHub API 和当前架构的 Xray 发行包（完整下载）'
-  case $(uname -m) in
-    x86_64) asset=Xray-linux-64.zip ;;
-    aarch64|arm64) asset=Xray-linux-arm64-v8a.zip ;;
-    *) die '此预检仅支持 x86_64 和 arm64' ;;
-  esac
-  download 'https://api.github.com/repos/XTLS/Xray-core/releases/latest' "$STAGE/release.json"
-  url=$(python3 -I - "$STAGE/release.json" "$asset" <<'PY'
-import json,sys
-with open(sys.argv[1]) as f:
-    files=json.load(f)['assets']
-url=next(a['browser_download_url'] for a in files if a['name']==sys.argv[2])
-if not url.startswith('https://github.com/XTLS/Xray-core/releases/download/'):
-    raise SystemExit('unexpected asset URL')
-print(url)
-PY
-)
-  download "$url" "$STAGE/core.zip"
-  python3 -I - "$STAGE/core.zip" "$STAGE/release.json" "$asset" <<'PY'
-import json,sys,hashlib,zipfile
-with zipfile.ZipFile(sys.argv[1]) as z:
-    if 'xray' not in z.namelist() or z.testzip() is not None:
-        raise SystemExit('invalid Xray zip')
-with open(sys.argv[2]) as f:
-    asset=next(a for a in json.load(f)['assets'] if a['name']==sys.argv[3])
-with open(sys.argv[1],'rb') as f:
-    h=hashlib.sha256(f.read()).hexdigest()
-if asset.get('digest') and asset['digest']!='sha256:'+h:
-    raise SystemExit('release digest mismatch')
-print(sys.argv[3],h)
-PY
-  log '4/5 Nginx 签名密钥与 Debian 仓库'
+  if [[ $1 == --download-only ]]; then
+    log 'GitHub 依赖准备完成，未安装'
+    return
+  fi
+  log 'Nginx 签名密钥与 Debian 仓库'
   download 'https://nginx.org/keys/nginx_signing.key' "$STAGE/nginx.key"
   local suite
   suite=$(awk -F= '/^VERSION_CODENAME=/ {print $2}' /etc/os-release)
   [[ $suite == bookworm || $suite == trixie ]] || die '请使用 Debian 12 或 13 进行仓库预检'
   download "https://nginx.org/packages/mainline/debian/dists/$suite/Release" "$STAGE/Release"
   grep -q '^SHA256:' "$STAGE/Release" || die 'Nginx 仓库元数据校验失败'
-  log '5/5 ACME 目录和 Cloudflare API（不带凭据）'
+  log 'ACME 目录和 Cloudflare API（不带凭据）'
   download 'https://acme-v02.api.letsencrypt.org/directory' "$STAGE/acme.json"
   grep -q 'newOrder' "$STAGE/acme.json" || die 'ACME 目录无效'
   download 'https://api.cloudflare.com/client/v4/ips' "$STAGE/cf.json"
@@ -404,11 +541,41 @@ PY
 }
 
 install_xray_if_needed() {
-  [[ -x "$XRAY_BIN" ]] && return
-  local installer="$STAGE/install-release.sh"
+  local kind=full installer="$STAGE/install-release.sh" current expected
+  local -a options=()
+  if [[ -x "$XRAY_BIN" && $UPDATE_CORE == 0 ]]; then
+    log '复用已有 Xray，如需更新请显式使用 --update-xray'
+    if [[ $MODE == own && ! -x $ACME_HOME/acme.sh ]]; then prepare_artifacts acme; fi
+    return
+  fi
+  if (( DIRECT )); then
+    prepare_artifacts official
+    if [[ $MODE == own && ! -x $ACME_HOME/acme.sh ]]; then prepare_artifacts acme; fi
+    if [[ $CHANNEL == beta ]]; then options+=(--beta); fi
+  else
+    if [[ $MODE == external ]]; then kind=external; fi
+    prepare_artifacts "$kind"
+    if [[ -x $XRAY_BIN ]]; then
+      current=$("$XRAY_BIN" version | awk 'NR==1 {print $2}')
+      expected=$(<"$STAGE/version")
+      if dpkg --compare-versions "${current#v}" gt "${expected#v}"; then
+        die "当前 $current 高于候选版本 $expected，拒绝自动降级"
+      fi
+      if [[ ${current#v} == "${expected#v}" ]]; then log "已安装目标版本 $current"; return; fi
+    fi
+    options+=(--local "$STAGE/core.zip")
+    if [[ -s $STAGE/geoip.dat ]]; then options+=(--geoip "$STAGE/geoip.dat"); fi
+    if [[ -s $STAGE/geosite.dat ]]; then options+=(--geosite "$STAGE/geosite.dat"); fi
+  fi
   fetch_xray_installer
-  bash "$installer" install -u root
-  [[ -x "$XRAY_BIN" ]] || die 'Xray 安装后仍找不到可执行文件'
+  (umask 022; bash "$installer" install "${options[@]}")
+  [[ -x "$XRAY_BIN" ]] || die 'Xray 安装失败'
+  current=$("$XRAY_BIN" version | awk 'NR==1 {print $2}')
+  log "已安装 Xray $current"
+  if (( ! DIRECT )); then
+    expected=$(<"$STAGE/version")
+    [[ ${current#v} == "${expected#v}" ]] || die "Xray 版本与目标 $expected 不一致"
+  fi
 }
 
 read_secret_file() { [[ -s $1 ]] && tr -d '\r\n' <"$1" || true; }
@@ -591,14 +758,27 @@ issue_certificate() {
 }
 
 commit_and_validate() {
+  local svc_user svc_group
+  systemctl daemon-reload
+  svc_user=$(systemctl show xray.service -p User --value)
+  svc_group=$(systemctl show xray.service -p Group --value)
+  svc_user=${svc_user:-root}
+  svc_group=${svc_group:-$(id -gn "$svc_user")}
+  case "$svc_user:$svc_group" in
+    xray:xray|root:root) ;;
+    *) die "Unexpected Xray service identity: $svc_user:$svc_group" ;;
+  esac
+  command -v runuser >/dev/null || die "Missing runuser (util-linux)"
   prepare_backup
   COMMITTED=1
   trap rollback_on_err ERR
+  trap '' HUP
   trap 'trap - ERR INT TERM; rollback; exit 130' INT TERM
-  install -d -m 755 "$XRAY_ROOT" "$XRAY_CONFIG_DIR" "$DROPIN_DIR"
+  install -d -o root -g "$svc_group" -m 750 "$XRAY_ROOT" "$XRAY_CONFIG_DIR"
+  install -d -m 755 "$DROPIN_DIR"
   local f
   for f in log routing inbounds outbounds policy; do
-    install -m 600 "$STAGE/confs/$f.json" "$XRAY_CONFIG_DIR/.$f.next"
+    install -o root -g "$svc_group" -m 640 "$STAGE/confs/$f.json" "$XRAY_CONFIG_DIR/.$f.next"
     mv -f "$XRAY_CONFIG_DIR/.$f.next" "$XRAY_CONFIG_DIR/$f.json"
   done
   if [[ $ROLE == A ]]; then
@@ -621,7 +801,7 @@ EOF
       chmod 644 "$WEB_ROOT/index.html"
     fi
   fi
-  "$XRAY_BIN" run -test -confdir "$XRAY_CONFIG_DIR"
+  runuser -u "$svc_user" -g "$svc_group" -- "$XRAY_BIN" run -test -confdir "$XRAY_CONFIG_DIR"
   if [[ "$MODE" == own ]]; then nginx -t; fi
   systemctl daemon-reload
   systemctl enable xray >/dev/null
@@ -631,7 +811,7 @@ EOF
   systemctl is-active --quiet xray
   if [[ "$MODE" == own ]]; then systemctl is-active --quiet nginx; fi
   COMMITTED=0
-  trap - INT TERM
+  trap - INT TERM HUP
   trap on_err ERR
 }
 
@@ -663,14 +843,22 @@ configure_swap() (
 )
 
 main() {
-  if [[ ${1:-} == --check-network ]]; then
-    [[ $# == 1 ]] || die '--check-network 必须单独使用'
+  if [[ ${1:-} == --check-network || ${1:-} == --download-only ]]; then
+    local task=$1 arg
+    shift
+    for arg in "$@"; do
+      case "$arg" in --ipv4|--beta|--stable|--offline) ;; *) die "预下载参数错误 $arg" ;; esac
+    done
+    parse_args "$@"
+    require_root_debian
     dependencies network readonly
-    check_network
+    lock_config
+    check_network "$task"
     return
   fi
   SWAP_AUTO=0
   parse_args "$@"
+  (( ! (OFFLINE && DIRECT) )) || die '--offline 和 --official-online 不能同时使用'
   if ((DRY_RUN)); then
     dependencies preview readonly
   else
@@ -1073,7 +1261,7 @@ def atomic(path, payload):
             if path.exists() and hasattr(os,'fchown'):
                 st=path.stat()
                 os.fchown(f.fileno(),st.st_uid,st.st_gid)
-                os.fchmod(f.fileno(),st.st_mode & 0o770)
+                os.fchmod(f.fileno(),st.st_mode & 0o777)
             os.fsync(f.fileno())
         except BaseException:
             tmp.unlink(missing_ok=True)
@@ -1132,6 +1320,8 @@ def apply_changes(a,paths,files,profile=None):
             require(input().lower()=='y','已取消')
         if profile and not PROFILE.exists():
             files[PROFILE]=dump(profile)
+        if hasattr(signal,'SIGHUP'):
+            signal.signal(signal.SIGHUP,signal.SIG_IGN)
         commit(files)
 
 def bind(data,pair):
@@ -1165,7 +1355,8 @@ def main():
     require(not (a.op in ('list','check','bind','remove') and any([a.backend,a.host,a.address])),"该命令不接受上行地址选项")
     require(CONF.is_dir() and not CONF.is_symlink(),'配置目录不存在或是符号链接')
     paths=list(CONF.iterdir())
-    require(all(p.is_file() and not p.is_symlink() and p.name in {'routing.json','outbounds.json','inbounds.json','policy.json','log.json'} for p in paths),'发现额外配置，请人工核对')
+    extras=[p.name for p in paths if not p.is_file() or p.is_symlink() or p.name not in {'routing.json','outbounds.json','inbounds.json','policy.json','log.json'}]
+    require(not extras,'配置目录有额外条目，请核对 '+repr(extras))
     data={}
     for p in paths:
         part=json.loads(p.read_bytes())
@@ -1221,6 +1412,14 @@ lock_config() {
 }
 
 case ${1:-} in
+  --tmux)
+    shift
+    (( $# )) || die '请指定需要执行的参数'
+    [[ -z ${TMUX:-} ]] || die '已处于 tmux 内，请去掉 --tmux'
+    command -v tmux >/dev/null || die '请先 apt-get install -y tmux'
+    for arg in "$@"; do [[ $arg != --cf-token ]] || die '请在会话内输入 Token'; done
+    exec tmux new-session -s rgre bash -c 'bash "$@"; rc=$?; echo "退出码 $rc，按回车关闭会话"; read -r; exit "$rc"' rgre "$(realpath "$0")" "$@"
+    ;;
   --install-deps)
     (( $# <= 2 )) || die '仅接受一个依赖组'
     require_root_debian
