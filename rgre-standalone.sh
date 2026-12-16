@@ -3,7 +3,8 @@ set -Eeuo pipefail
 IFS=$'\n\t'
 umask 077
 
-VERSION="5.2.0"
+VERSION="5.2.1"
+MIRRORS=ask
 CHANNEL=beta OFFLINE=0 IPV4=0 DIRECT=0 UPDATE_CORE=0
 CURL_FAMILY=()
 PEER_NAME=""
@@ -68,6 +69,8 @@ usage() {
   --download-only           预下载 GitHub 依赖，不安装
   --beta | --stable         默认最新测试版，可选正式版
   --offline                 只从本地缓存获取 GitHub 依赖，APT 和证书仍需联网
+  --use-mirrors             允许已验证摘要的发行包经 ghfast.top、gh-proxy.com 回退
+  --no-mirrors              不询问，只使用官方渠道
   --ipv4                    内置下载器仅使用 IPv4
   --official-online         使用官方安装器在线下载，不复用核心包
   --update-xray             正式部署时显式更新已有 Xray
@@ -106,6 +109,8 @@ parse_args() {
       --swap-auto) SWAP_AUTO=1; shift ;;
       --beta) CHANNEL=beta; shift ;;
       --stable) CHANNEL=stable; shift ;;
+      --use-mirrors) MIRRORS=1; shift ;;
+      --no-mirrors) MIRRORS=0; shift ;;
       --offline) OFFLINE=1; shift ;;
       --ipv4) IPV4=1; CURL_FAMILY=(-4); shift ;;
       --official-online) DIRECT=1; shift ;;
@@ -351,8 +356,30 @@ download() {
     --retry 5 --retry-all-errors --connect-timeout 15 --max-time 300 --output "$2" "$1"
 }
 
+choose_mirrors() {
+  local answer=''
+  if (( OFFLINE || DIRECT )); then
+    [[ $MIRRORS != 1 ]] || die '--use-mirrors 与 --offline 或 --official-online 互斥'
+    MIRRORS=0
+    return 0
+  fi
+  if [[ $MIRRORS == ask ]]; then
+    MIRRORS=0
+    if [[ -t 0 ]]; then
+      log 'GitHub 发行包优先直连。备选服务会看到下载地址和来源 IP，文件按官方 SHA256 校验。'
+      read -r -p '直连失败时，是否依次使用 ghfast.top 和 gh-proxy.com？[y/N] ' answer || die '输入中断'
+      if [[ ${answer,,} == y || ${answer,,} == yes ]]; then MIRRORS=1; fi
+    fi
+  fi
+  if [[ $MIRRORS == 1 ]]; then
+    log '发行包回退已启用：GitHub → ghfast.top → gh-proxy.com → 官方 API'
+  else
+    log '仅使用官方 GitHub 渠道'
+  fi
+}
+
 prepare_artifacts() {
-  python3 -I - "$STAGE" "$CHANNEL" "$OFFLINE" "$IPV4" "$1" <<'RGRE_DOWNLOADS'
+  python3 -I - "$STAGE" "$CHANNEL" "$OFFLINE" "$IPV4" "$1" "$MIRRORS" <<'RGRE_DOWNLOADS'
 """Download verified Xray bundles. Never execute downloaded code in this module."""
 import hashlib,json,os,platform,re,shutil,subprocess,sys,tarfile,time,zipfile
 from pathlib import Path
@@ -378,7 +405,7 @@ def transfer(urls,path,ipv4,verify,resume=False):
              '--connect-timeout','15','--max-time','600','--speed-limit','512','--speed-time','60']
         if ipv4: cmd+=['-4']
         if resume and part.exists() and part.stat().st_size: cmd+=['-C','-']
-        if 'api.github.com/repos/' in url and '/releases/assets/' in url:
+        if url.startswith('https://api.github.com/repos/') and '/releases/assets/' in url:
             cmd+=['-H','Accept: application/octet-stream']
         log('下载',path.name,i+1,'/6',url.split('/')[2])
         rc=subprocess.run(cmd+['-o',str(part),url]).returncode
@@ -421,7 +448,7 @@ def choose(rows,name,beta):
 def private_directory(d):
     return not d.is_symlink() and d.is_dir() and d.stat().st_uid==0 and not d.stat().st_mode&0o077
 
-def main(stage,channel,offline,ipv4,kind,root=Path('/var/cache/rgre')):
+def main(stage,channel,offline,ipv4,kind,root=Path('/var/cache/rgre'),mirrors=False):
     stage=Path(stage)
     arch={'x86_64':'64','aarch64':'arm64-v8a','arm64':'arm64-v8a'}[platform.machine()]
     cache=root/('v52-'+channel+'-'+arch)
@@ -474,6 +501,11 @@ def main(stage,channel,offline,ipv4,kind,root=Path('/var/cache/rgre')):
         log(repo,tag,name)
         digest=a['digest'][7:]
         urls=['https://github.com/'+repo+'/releases/download/'+tag+'/'+name,base+'/assets/'+str(int(a['id']))]
+        if mirrors and not offline:
+            direct,api=urls
+            first='https://ghfast.top/'+direct
+            second='https://gh-proxy.com/'+direct
+            urls=[direct,first,second,api,direct,api]
         p=fetch(digest+'-'+name,urls,corezip if name.endswith('.zip') else lambda p:require(p.stat().st_size>0,'empty'),digest,True)
         shutil.copyfile(p,stage/name)
         if not offline:
@@ -496,7 +528,7 @@ def main(stage,channel,offline,ipv4,kind,root=Path('/var/cache/rgre')):
     log('缓存目录',cache)
 
 if __name__=='__main__':
-    try: main(sys.argv[1],sys.argv[2],sys.argv[3]=='1',sys.argv[4]=='1',sys.argv[5])
+    try: main(sys.argv[1],sys.argv[2],sys.argv[3]=='1',sys.argv[4]=='1',sys.argv[5],mirrors=sys.argv[6]=='1')
     except Exception as e: sys.exit('依赖准备失败：'+str(e))
 RGRE_DOWNLOADS
 }
@@ -847,10 +879,11 @@ main() {
     local task=$1 arg
     shift
     for arg in "$@"; do
-      case "$arg" in --ipv4|--beta|--stable|--offline) ;; *) die "预下载参数错误 $arg" ;; esac
+      case "$arg" in --ipv4|--beta|--stable|--offline|--use-mirrors|--no-mirrors) ;; *) die "预下载参数错误 $arg" ;; esac
     done
     parse_args "$@"
     require_root_debian
+    choose_mirrors
     dependencies network readonly
     lock_config
     check_network "$task"
@@ -864,6 +897,7 @@ main() {
   else
     require_root_debian
     platform_check || die '系统不符合要求'
+    if [[ ! -x $XRAY_BIN || $UPDATE_CORE == 1 ]]; then choose_mirrors; else MIRRORS=0; fi
     dependencies full install
     lock_config
   fi
