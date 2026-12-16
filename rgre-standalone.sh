@@ -3,7 +3,7 @@ set -Eeuo pipefail
 IFS=$'\n\t'
 umask 077
 
-VERSION="5.0.0"
+VERSION="5.0.1"
 PEER_NAME=""
 LOCAL_TCP=0
 XHTTP_HOST=""
@@ -60,6 +60,7 @@ usage() {
   --cf-account-id ID        Cloudflare Account ID（也可使用环境变量）
   --cf-token TOKEN          Cloudflare DNS API Token（推荐交互隐藏输入）
   --rotate-secrets          明确轮换 UUID、X25519 密钥及 Short ID
+  --check-network           仅下载官方依赖做校验，临时文件退出时清理
   --dry-run                 仅在临时目录生成配置和分享链接，不安装或改系统
   --swap-auto               以物理内存的两倍为总 Swap 目标，仅补足差额
   --skip-packages           不自动安装 apt 依赖
@@ -210,19 +211,95 @@ require_root_debian() {
 
 install_dependencies() {
   local missing=() cmd
-  for cmd in curl jq openssl systemctl socat python3; do command -v "$cmd" >/dev/null || missing+=("$cmd"); done
+  for cmd in curl jq openssl systemctl socat python3 tar gzip unzip crontab; do command -v "$cmd" >/dev/null || missing+=("$cmd"); done
   ((${#missing[@]} == 0)) && return
   ((SKIP_PACKAGES == 0)) || die "缺少依赖：${missing[*]}"
   apt-get update
-  DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends curl jq openssl ca-certificates socat python3
+  DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends curl jq openssl ca-certificates socat python3 tar gzip unzip cron
 }
 
-download() { curl --fail --silent --show-error --location --retry 3 --retry-all-errors --connect-timeout 10 --max-time 180 --output "$2" "$1"; }
+download() {
+  curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location \
+    --retry 2 --retry-all-errors --connect-timeout 10 --max-time 180 --output "$2" "$1"
+}
+
+fetch_xray_installer() {
+  local archive="$STAGE/xray-install.tar.gz"
+  download 'https://github.com/XTLS/Xray-install/archive/refs/heads/main.tar.gz' "$archive"
+  tar -xOzf "$archive" --wildcards '*/install-release.sh' >"$STAGE/install-release.sh"
+  [[ -s "$STAGE/install-release.sh" ]] || die '未找到 Xray 官方安装器'
+  bash -n "$STAGE/install-release.sh"
+}
+
+fetch_acme_source() {
+  local archive="$STAGE/acme.tar.gz"
+  download 'https://github.com/acmesh-official/acme.sh/archive/master.tar.gz' "$archive"
+  mkdir -p "$STAGE/acme-src"
+  tar --no-same-owner --no-same-permissions -xzf "$archive" --strip-components=1 -C "$STAGE/acme-src"
+  [[ -s "$STAGE/acme-src/acme.sh" && -s "$STAGE/acme-src/dnsapi/dns_cf.sh" ]] || die 'acme.sh 源码或 dns_cf 插件缺失'
+  sh -n "$STAGE/acme-src/acme.sh"
+}
+
+check_network() {
+  local cmd asset url
+  for cmd in curl tar gzip python3; do
+    command -v "$cmd" >/dev/null || die "预检缺少 $cmd，请先安装该依赖"
+  done
+  STAGE=$(mktemp -d "${TMPDIR:-/tmp}/rgre-check.XXXXXX")
+  log '1/5 Xray 安装器源码包'
+  fetch_xray_installer
+  log '2/5 acme.sh 源码包及 DNS 插件'
+  fetch_acme_source
+  log '3/5 GitHub API 和当前架构的 Xray 发行包（完整下载）'
+  case $(uname -m) in
+    x86_64) asset=Xray-linux-64.zip ;;
+    aarch64|arm64) asset=Xray-linux-arm64-v8a.zip ;;
+    *) die '此预检仅支持 x86_64 和 arm64' ;;
+  esac
+  download 'https://api.github.com/repos/XTLS/Xray-core/releases/latest' "$STAGE/release.json"
+  url=$(python3 -I - "$STAGE/release.json" "$asset" <<'PY'
+import json,sys
+with open(sys.argv[1]) as f:
+    files=json.load(f)['assets']
+url=next(a['browser_download_url'] for a in files if a['name']==sys.argv[2])
+if not url.startswith('https://github.com/XTLS/Xray-core/releases/download/'):
+    raise SystemExit('unexpected asset URL')
+print(url)
+PY
+)
+  download "$url" "$STAGE/core.zip"
+  python3 -I - "$STAGE/core.zip" "$STAGE/release.json" "$asset" <<'PY'
+import json,sys,hashlib,zipfile
+with zipfile.ZipFile(sys.argv[1]) as z:
+    if 'xray' not in z.namelist() or z.testzip() is not None:
+        raise SystemExit('invalid Xray zip')
+with open(sys.argv[2]) as f:
+    asset=next(a for a in json.load(f)['assets'] if a['name']==sys.argv[3])
+with open(sys.argv[1],'rb') as f:
+    h=hashlib.sha256(f.read()).hexdigest()
+if asset.get('digest') and asset['digest']!='sha256:'+h:
+    raise SystemExit('release digest mismatch')
+print(sys.argv[3],h)
+PY
+  log '4/5 Nginx 签名密钥与 Debian 仓库'
+  download 'https://nginx.org/keys/nginx_signing.key' "$STAGE/nginx.key"
+  local suite
+  suite=$(awk -F= '/^VERSION_CODENAME=/ {print $2}' /etc/os-release)
+  [[ $suite == bookworm || $suite == trixie ]] || die '请使用 Debian 12 或 13 进行仓库预检'
+  download "https://nginx.org/packages/mainline/debian/dists/$suite/Release" "$STAGE/Release"
+  grep -q '^SHA256:' "$STAGE/Release" || die 'Nginx 仓库元数据校验失败'
+  log '5/5 ACME 目录和 Cloudflare API（不带凭据）'
+  download 'https://acme-v02.api.letsencrypt.org/directory' "$STAGE/acme.json"
+  grep -q 'newOrder' "$STAGE/acme.json" || die 'ACME 目录无效'
+  download 'https://api.cloudflare.com/client/v4/ips' "$STAGE/cf.json"
+  python3 -I -c 'import json,sys;sys.exit(0 if json.load(open(sys.argv[1])).get("success") is True else 1)' "$STAGE/cf.json"
+  log '预检通过。未安装软件，未验证 DNS 令牌、签发、APT 依赖和服务启动。'
+}
+
 install_xray_if_needed() {
   [[ -x "$XRAY_BIN" ]] && return
   local installer="$STAGE/install-release.sh"
-  download 'https://github.com/XTLS/Xray-install/raw/main/install-release.sh' "$installer"
-  bash -n "$installer"
+  fetch_xray_installer
   bash "$installer" install -u root
   [[ -x "$XRAY_BIN" ]] || die 'Xray 安装后仍找不到可执行文件'
 }
@@ -372,8 +449,15 @@ install_nginx() {
   DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gnupg debian-archive-keyring
   local key_tmp="$STAGE/nginx_signing.key" keyring=/usr/share/keyrings/nginx-archive-keyring.gpg fingerprint
   download 'https://nginx.org/keys/nginx_signing.key' "$key_tmp"
-  fingerprint=$(gpg --show-keys --with-colons "$key_tmp" | awk -F: '$1=="fpr" {print $10; exit}')
-  grep -Fxq 573BFD6B3D8FBC641079A6ABABF5BD827BD9BF62 <<<"$fingerprint" || die 'Nginx 签名密钥指纹不匹配'
+  fingerprint=$(gpg --show-keys --with-colons "$key_tmp" | awk -F: '$1=="pub" {want=1} $1=="fpr" && want {print $10; want=0}')
+  [[ -n $fingerprint ]] || die '缺少 Nginx 密钥指纹'
+  local fp
+  while IFS= read -r fp; do
+    case "$fp" in
+      8540A6F18833A80E9C1653A42FD21310B49F6B46|573BFD6B3D8FBC641079A6ABABF5BD827BD9BF62|9E9BE90EACBCDE69FE9B204CBCDCD8A38D88A2B3) ;;
+      *) die "Nginx 签名密钥指纹不匹配 $fp" ;;
+    esac
+  done <<<"$fingerprint"
   gpg --dearmor --yes --output "$keyring" "$key_tmp"
   chmod 644 "$keyring"
   printf 'deb [signed-by=%s] https://nginx.org/packages/mainline/debian %s nginx\n' "$keyring" "$VERSION_CODENAME" >/etc/apt/sources.list.d/nginx.list
@@ -388,7 +472,9 @@ issue_certificate() {
   if [[ -s "$SSL_DIR/$DOMAIN.fullchain.cer" && -s "$SSL_DIR/$DOMAIN.key" ]]; then log '复用现有证书'; return; fi
   [[ -n "$ACME_EMAIL" && -n "$CF_ACCOUNT_ID" && -n "$CF_TOKEN" ]] || die '申请证书需要 ACME 邮箱和 Cloudflare 凭据'
   if [[ ! -x "$ACME_HOME/acme.sh" ]]; then
-    local installer="$STAGE/acme-install.sh"; download 'https://get.acme.sh' "$installer"; bash -n "$installer"; bash "$installer" --home "$ACME_HOME" --accountemail "$ACME_EMAIL"
+    fetch_acme_source
+    (cd "$STAGE/acme-src" && sh ./acme.sh --install --home "$ACME_HOME" --accountemail "$ACME_EMAIL")
+    [[ -x "$ACME_HOME/acme.sh" ]] || die 'acme.sh 安装失败' 
   fi
   chmod 700 "$ACME_HOME"; export CF_Account_ID="$CF_ACCOUNT_ID" CF_Token="$CF_TOKEN"
   "$ACME_HOME/acme.sh" --set-default-ca --server letsencrypt
@@ -470,6 +556,11 @@ configure_swap() (
 )
 
 main() {
+  if [[ ${1:-} == --check-network ]]; then
+    [[ $# == 1 ]] || die '--check-network 必须单独使用'
+    check_network
+    return
+  fi
   SWAP_AUTO=0
   parse_args "$@"
   if ((DRY_RUN)); then
