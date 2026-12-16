@@ -3,7 +3,7 @@ set -Eeuo pipefail
 IFS=$'\n\t'
 umask 077
 
-VERSION="5.0.1"
+VERSION="5.1.0"
 PEER_NAME=""
 LOCAL_TCP=0
 XHTTP_HOST=""
@@ -39,6 +39,8 @@ usage() {
   cat <<'EOF'
 用法：sudo ./rgre.sh [选项]
 
+  --check-env [--port P] [--backend-port P]  只读检查双机环境，默认 443 和 2023
+  --install-deps [full|peer|network|preview]  仅补装基础依赖，默认 full
   peer bind --pair-file FILE             B 仅更新桥接 UUID
   peer list | check                     查看 A 的授权或校验配置
   peer add|export|rotate|remove NAME     节点管理，详见 peer --help
@@ -209,13 +211,118 @@ require_root_debian() {
   [[ ${VERSION_ID%%.*} == 12 || ${VERSION_ID%%.*} == 13 ]] || warn "未在 Debian ${VERSION_ID:-unknown} 上验证"
 }
 
-install_dependencies() {
-  local missing=() cmd
-  for cmd in curl jq openssl systemctl socat python3 tar gzip unzip crontab; do command -v "$cmd" >/dev/null || missing+=("$cmd"); done
-  ((${#missing[@]} == 0)) && return
-  ((SKIP_PACKAGES == 0)) || die "缺少依赖：${missing[*]}"
-  apt-get update
-  DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends curl jq openssl ca-certificates socat python3 tar gzip unzip cron
+# Profiles share command-to-package mappings. Never write to stdout here:
+# peer export uses stdout for credentials.
+dependencies() {
+  local IFS=' '
+  local profile=$1 policy=$2 item cmd pkg
+  local -a items=() missing=()
+  case "$profile" in
+    peer) items=(python3 flock:util-linux) ;;
+    network) items=(curl tar gzip python3 ca:ca-certificates) ;;
+    preview) items=(jq openssl) ;;
+    full) items=(flock:util-linux mkswap:util-linux swapon:util-linux ss:iproute2
+      curl tar gzip python3 ca:ca-certificates jq openssl socat unzip crontab:cron) ;;
+    *) die "未知依赖组 $profile" ;;
+  esac
+  for item in "${items[@]}"; do
+    cmd=${item%%:*}; pkg=${item##*:}
+    if [[ $cmd == ca ]]; then
+      [[ ! -s /etc/ssl/certs/ca-certificates.crt ]] || continue
+    elif command -v "$cmd" >/dev/null; then
+      continue
+    fi
+    case " ${missing[*]} " in *" $pkg "*) continue ;; esac
+    missing+=("$pkg")
+  done
+  if (( ${#missing[@]} == 0 )); then return 0; fi
+  warn "$profile 缺少软件包或文件损坏：${missing[*]}"
+  if [[ $policy == report ]]; then return 1; fi
+  if [[ $policy == readonly || $SKIP_PACKAGES == 1 ]]; then
+    die "请先执行 bash rgre.sh --install-deps $profile"
+  fi
+  if [[ $policy == ask ]]; then
+    local answer
+    [[ -t 0 ]] || die "非交互环境请先执行 --install-deps $profile"
+    read -r -p "通过 APT 补装上述软件包？[y/N] " answer
+    [[ $answer =~ ^[yY]$ ]] || die '已取消'
+  fi
+  command -v apt-get >/dev/null || die '缺少 apt-get'
+  apt-get update >&2
+  DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${missing[@]}" >&2
+  dependencies "$profile" readonly
+}
+
+platform_check() {
+  local bad=0
+  if [[ ! -r /etc/os-release ]]; then warn '无法识别系统'; return 1; fi
+  . /etc/os-release
+  log "系统 ${PRETTY_NAME:-unknown}，架构 $(uname -m)"
+  [[ ${ID:-} == debian ]] || { warn '仅支持 Debian'; bad=1; }
+  case ${VERSION_ID:-} in 12|13) ;; *) warn '推荐 Debian 12/13，仓库预检仅支持这两个版本' ;; esac
+  case $(uname -m) in x86_64|aarch64) ;; *) warn '未验证的处理器架构' ;; esac
+  if ! command -v systemctl >/dev/null || [[ ! -d /run/systemd/system ]]; then
+    warn '需要以 systemd 启动的主机'; bad=1
+  fi
+  return "$bad"
+}
+
+renewal_status() {
+  if ! systemctl is-active --quiet cron; then warn 'cron 未运行，请检查证书续期调度'; fi
+  if ! systemctl is-enabled --quiet cron; then warn 'cron 未设置开机启动'; fi
+  if [[ -x $ACME_HOME/acme.sh ]]; then
+    if ! crontab -l 2>/dev/null | grep -E '^[[:space:]]*[^#[:space:]].*acme[.]sh.*--cron' >/dev/null; then
+      warn '当前用户未发现 acme.sh 续期任务，请核对其他调度方式'
+    else log '发现 acme.sh 续期任务（未执行续期）'; fi
+  else log '尚未检测到 acme.sh'; fi
+}
+
+inspect_listener() {
+  local proto=$1 port=$2 owner=$3 rows row
+  rows=$(ss -H -lnp "-$proto" "sport = :$port") || { warn "读取端口 $port 失败"; return 1; }
+  [[ -n $rows ]] || return 0
+  while IFS= read -r row; do
+    if [[ $row == *"(\"$owner\","* ]]; then
+      if [[ $owner == nginx && $port == 80 || -s $SECRETS_DIR/rgre-role ]]; then
+        log "$proto/$port 已由 $owner 使用，允许复用，请核对配置"; continue
+      fi
+    fi
+    warn "端口占用 ($proto/$port)：$row"
+    return 1
+  done <<<"$rows"
+}
+
+ports_check() {
+  local bad=0
+  inspect_listener t "$PUBLIC_PORT" xray || bad=1
+  inspect_listener t 2013 xray || bad=1
+  if [[ $MODE == own ]]; then
+    inspect_listener t 80 nginx || bad=1
+    inspect_listener u "$PUBLIC_PORT" nginx || bad=1
+  fi
+  if [[ -n $ROLE || $LOCAL_TCP == 1 ]]; then
+    inspect_listener t "$BACKEND_PORT" xray || bad=1
+  fi
+  return "$bad"
+}
+
+check_env() {
+  local bad=0
+  platform_check || bad=1
+  dependencies full report || bad=1
+  if [[ $EUID != 0 ]]; then warn '非 root 可能无法识别监听进程及 root 续期任务'; fi
+  renewal_status
+  if command -v nginx >/dev/null; then
+    if ! nginx -V 2>&1 | grep -- '--with-http_v3_module' >/dev/null; then
+      warn '现有 Nginx 未检测到 HTTP/3 模块'; bad=1
+    fi
+  fi
+  if command -v ss >/dev/null; then
+    log "按双机配置检查 TCP $PUBLIC_PORT、2013、80、$BACKEND_PORT 及 UDP $PUBLIC_PORT"
+    ports_check || bad=1
+  fi
+  (( bad == 0 )) || die '环境检查有未通过项，请查看上方输出'
+  log '环境检查通过，续期警告需单独核对'
 }
 
 download() {
@@ -558,18 +665,19 @@ configure_swap() (
 main() {
   if [[ ${1:-} == --check-network ]]; then
     [[ $# == 1 ]] || die '--check-network 必须单独使用'
+    dependencies network readonly
     check_network
     return
   fi
   SWAP_AUTO=0
   parse_args "$@"
   if ((DRY_RUN)); then
-    command -v jq >/dev/null || die '非破坏性生成需要 jq'
-    command -v openssl >/dev/null || die '非破坏性生成需要 openssl'
+    dependencies preview readonly
   else
     require_root_debian
+    platform_check || die '系统不符合要求'
+    dependencies full install
     lock_config
-    install_dependencies
   fi
   STAGE=$(mktemp -d "${TMPDIR:-/tmp}/rgre.XXXXXX")
   mkdir -p "$STAGE/confs" "$STAGE/secrets"
@@ -599,6 +707,7 @@ main() {
       case "${file##*/}" in log.json|policy.json|inbounds.json|outbounds.json|routing.json) ;; *) die "配置目录有其他文件，停止覆盖" ;; esac
     done
   fi
+  ports_check || die '检测到端口冲突，未停止任何服务'
   if ((ASSUME_YES == 0)); then
     local confirm
     read -r -p '即将安装依赖服务并配置证书，继续？[y/N] ' confirm
@@ -606,7 +715,7 @@ main() {
   fi
   configure_swap
   install_xray_if_needed
-  if [[ "$MODE" == own ]]; then install_nginx; issue_certificate; fi
+  if [[ "$MODE" == own ]]; then install_nginx; issue_certificate; renewal_status; fi
   load_or_create_secrets "$STAGE/secrets"; render_xray "$STAGE/confs" "$STAGE/secrets"
   if [[ "$MODE" == own ]]; then render_nginx "$STAGE/reality.conf"; fi
   if ((ASSUME_YES == 0)); then local answer; read -r -p '将备份并应用配置，继续？[y/N] ' answer; [[ $answer =~ ^[Yy]$ ]] || die '已取消'; fi
@@ -1111,11 +1220,38 @@ lock_config() {
   flock -n 9 || die "已有 rgre 操作，请稍后重试"
 }
 
-if [[ ${1:-} == peer ]]; then
-  shift
-  require_root_debian
-  lock_config
-  peer_manager "$@"
-else
-  main "$@"
-fi
+case ${1:-} in
+  --install-deps)
+    (( $# <= 2 )) || die '仅接受一个依赖组'
+    require_root_debian
+    dependencies "${2:-full}" install
+    log '基础依赖就绪'
+    ;;
+  --check-env)
+    shift
+    MODE=own ROLE=B PUBLIC_PORT=443
+    while (( $# )); do
+      case "$1" in
+        --port) need_arg "$@"; PUBLIC_PORT=$2 ;;
+        --backend-port) need_arg "$@"; BACKEND_PORT=$2 ;;
+        *) die "不支持的检查参数 $1" ;;
+      esac
+      shift 2
+    done
+    valid_port "$PUBLIC_PORT" && valid_port "$BACKEND_PORT" || die '无效端口'
+    [[ $PUBLIC_PORT != "$BACKEND_PORT" && $PUBLIC_PORT != 2013 && $BACKEND_PORT != 2013 && $PUBLIC_PORT != 80 && $BACKEND_PORT != 80 ]] || die '端口冲突'
+    check_env
+    ;;
+  peer)
+    shift
+    require_root_debian
+    policy=ask
+    for arg in "$@"; do
+      case "$arg" in --dry-run|--help|-h) policy=readonly ;; esac
+    done
+    dependencies peer "$policy"
+    lock_config
+    peer_manager "$@"
+    ;;
+  *) main "$@" ;;
+esac
