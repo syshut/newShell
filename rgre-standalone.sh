@@ -3,7 +3,7 @@ set -Eeuo pipefail
 IFS=$'\n\t'
 umask 077
 
-VERSION="5.2.1"
+VERSION="5.2.2"
 MIRRORS=ask
 CHANNEL=beta OFFLINE=0 IPV4=0 DIRECT=0 UPDATE_CORE=0
 CURL_FAMILY=()
@@ -419,6 +419,17 @@ def transfer(urls,path,ipv4,verify,resume=False):
         if not resume or rc in (0,22,33,36): part.unlink(missing_ok=True)
     raise ValueError('下载失败 '+path.name+'，可再次运行以复用缓存')
 
+def extract_systemd(archive_path,output):
+    with tarfile.open(archive_path,'r:gz') as t:
+        matches=[m for m in t if m.isfile() and m.name.count('/')==1
+                 and m.name.partition('/')[0] not in ('','.','..')
+                 and m.name.endswith('/install-release.sh')]
+        require(len(matches)==1,'无法唯一定位根目录 install-release.sh')
+        data=t.extractfile(matches[0]).read()
+        require(b'systemctl' in data and b'No OpenRC init-system detected' not in data,'非 systemd 安装器')
+        output.write_bytes(data)
+        log('已选择 systemd 安装器',matches[0].name)
+
 def archive(p,expected):
     with tarfile.open(p,'r:gz') as t:
         files=set()
@@ -476,6 +487,7 @@ def main(stage,channel,offline,ipv4,kind,root=Path('/var/cache/rgre'),mirrors=Fa
           'https://github.com/'+repo+'/archive/refs/heads/'+branch+'.tar.gz'],lambda p:archive(p,expected))
         shutil.copyfile(p,stage/name)
     source('XTLS/Xray-install','main','xray-install.tar.gz',['install-release.sh'])
+    extract_systemd(stage/'xray-install.tar.gz',stage/'install-release.sh')
     if kind=='official': return
     if kind!='external': source('acmesh-official/acme.sh','master','acme.tar.gz',['acme.sh','dnsapi/dns_cf.sh'])
     if kind=='acme': return
@@ -534,8 +546,7 @@ RGRE_DOWNLOADS
 }
 
 fetch_xray_installer() {
-  local archive="$STAGE/xray-install.tar.gz"
-  tar -xOzf "$archive" --wildcards '*/install-release.sh' >"$STAGE/install-release.sh"
+  # prepare_artifacts extracts only the unique top-level systemd script.
   [[ -s "$STAGE/install-release.sh" ]] || die '未找到 Xray 官方安装器'
   bash -n "$STAGE/install-release.sh"
 }
