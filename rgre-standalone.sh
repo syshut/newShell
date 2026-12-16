@@ -3,7 +3,8 @@ set -Eeuo pipefail
 IFS=$'\n\t'
 umask 077
 
-VERSION="5.2.2"
+VERSION="5.3.0"
+SITE=""
 MIRRORS=ask
 CHANNEL=beta OFFLINE=0 IPV4=0 DIRECT=0 UPDATE_CORE=0
 CURL_FAMILY=()
@@ -42,6 +43,8 @@ usage() {
   cat <<'EOF'
 用法：sudo ./rgre.sh [选项]
 
+  --install-site DOMAIN     仅部署内置静态云盘首页并重载 Nginx
+  --site netdisk            正式部署后安装静态云盘首页
   --check-env [--port P] [--backend-port P]  只读检查双机环境，默认 443 和 2023
   --install-deps [full|peer|network|preview]  仅补装基础依赖，默认 full
   peer bind --pair-file FILE             B 仅更新桥接 UUID
@@ -87,6 +90,7 @@ need_arg() { (($# >= 2)) || die "$1 缺少参数"; }
 parse_args() {
   while (($#)); do
     case "$1" in
+      --site) need_arg "$@"; [[ $2 == netdisk ]] || die "仅支持 netdisk"; SITE=$2; shift 2 ;;
       --mode) need_arg "$@"; MODE=$2; shift 2 ;;
       --local-tcp) LOCAL_TCP=1; shift ;;
       --peer-name) need_arg "$@"; PEER_NAME=${2,,}; shift 2 ;;
@@ -796,7 +800,7 @@ issue_certificate() {
   chmod 700 "$ACME_HOME"; export CF_Account_ID="$CF_ACCOUNT_ID" CF_Token="$CF_TOKEN"
   "$ACME_HOME/acme.sh" --set-default-ca --server letsencrypt
   "$ACME_HOME/acme.sh" --issue --dns dns_cf -d "$DOMAIN" -d "*.$DOMAIN" --keylength ec-384
-  "$ACME_HOME/acme.sh" --install-cert -d "$DOMAIN" --ecc --cert-file "$SSL_DIR/$DOMAIN.cer" --key-file "$SSL_DIR/$DOMAIN.key" --fullchain-file "$SSL_DIR/$DOMAIN.fullchain.cer" --reloadcmd 'systemctl reload nginx'
+  "$ACME_HOME/acme.sh" --install-cert -d "$DOMAIN" --ecc --cert-file "$SSL_DIR/$DOMAIN.cer" --key-file "$SSL_DIR/$DOMAIN.key" --fullchain-file "$SSL_DIR/$DOMAIN.fullchain.cer" --reloadcmd 'if systemctl is-active --quiet nginx; then nginx -t && systemctl reload nginx; fi'
   chmod 600 "$SSL_DIR/$DOMAIN.key"; unset CF_Account_ID CF_Token
 }
 
@@ -916,6 +920,7 @@ main() {
   mkdir -p "$STAGE/confs" "$STAGE/secrets"
   prepare_templates
   collect_input; validate_input
+  [[ -z $SITE || $MODE == own ]] || die "外部目标模式不部署网站"
   if ((DRY_RUN)); then
     load_or_create_secrets "$STAGE/secrets"; render_xray "$STAGE/confs" "$STAGE/secrets"
     if [[ "$MODE" == own ]]; then render_nginx "$STAGE/reality.conf"; fi
@@ -954,6 +959,7 @@ main() {
   if ((ASSUME_YES == 0)); then local answer; read -r -p '将备份并应用配置，继续？[y/N] ' answer; [[ $answer =~ ^[Yy]$ ]] || die '已取消'; fi
   "$XRAY_BIN" run -test -confdir "$STAGE/confs"
   commit_and_validate
+  if [[ $SITE == netdisk ]]; then install_site "$DOMAIN" || warn "服务已部署，首页更新失败，可单独重试 --install-site"; fi
   printf '部署完成。备份：%s\n' "$BACKUP_DIR"
   make_share_link "$SECRETS_DIR"
 }
@@ -1456,7 +1462,77 @@ lock_config() {
   flock -n 9 || die "已有 rgre 操作，请稍后重试"
 }
 
+install_site() {
+  python3 -I - "$1" "$NGINX_CONF" "$BACKUP_ROOT" <<'RGRE_SITE'
+PAGE='<!DOCTYPE html>\n<html lang="zh-CN">\n<head>\n    <meta charset="UTF-8">\n    <meta name="viewport" content="width=device-width, initial-scale=1.0">\n    <meta http-equiv="X-UA-Compatible" content="ie=edge">\n    <title>云盘服务</title>\n    <style>\n        body, h1, p {\n            margin: 0;\n            padding: 0;\n            font-family: Arial, sans-serif;\n        }\n        body {\n            background-color: #f4f4f9;\n            display: flex;\n            justify-content: center;\n            align-items: center;\n            height: 100vh;\n        }\n        .login-container {\n            background-color: #fff;\n            padding: 30px;\n            border-radius: 10px;\n            box-shadow: 0 4px 8px rgba(0, 0, 0, 0.1);\n            width: 100%;\n            max-width: 400px;\n            text-align: center;\n        }\n        h1 {\n            font-size: 24px;\n            margin-bottom: 20px;\n        }\n\n        body { color:#22314a; padding:20px; box-sizing:border-box; min-height:100vh; height:auto }\n        .login-container { max-width:350px; padding:42px 26px; box-sizing:border-box }\n        svg { width:74px; margin-bottom:16px }\n        h1 { margin-bottom:12px; font-size:25px }\n        p { font-size:15px; color:#566680; line-height:1.8 }\n        .status { display:inline-block; margin-top:26px; background:#edf5ff; color:#075cb8; border-radius:20px; padding:5px 15px; font-size:13px }\n        .status::before { content:\'●\'; margin-right:7px; color:#147af3 }\n    </style>\n</head>\n<body>\n    <main class="login-container">\n        <svg viewBox="0 0 80 56" aria-hidden="true"><path fill="#087bfa" d="M19 52a17 17 0 0 1-2-34 23 23 0 0 1 44 3 16 16 0 0 1 1 31Z"/><path stroke="#fff" stroke-width="4" fill="none" stroke-linecap="round" stroke-linejoin="round" d="M40 42V21m-9 9 9-9 9 9"/></svg>\n        <h1>云盘服务</h1>\n        <p>当前页面暂未开放文件访问。</p>\n        <p class="status">仅限授权用户</p>\n    </main>\n</body>\n</html>'
+"""Publish a static page by changing only the website root in the managed vhost."""
+import hashlib,os,re,shutil,subprocess,sys,tempfile
+from pathlib import Path
+
+def change(text,domain,root):
+    if not re.fullmatch(r'[a-z0-9][a-z0-9.-]*[.][a-z]{2,63}',domain) or '..' in domain: raise ValueError('域名无效')
+    names=re.findall(r'(?m)^\s*server_name\s+([^;]+);',text)
+    if len(names)!=1 or not {domain,'www.'+domain}.issubset(names[0].split()): raise ValueError('站点域名不匹配')
+    roots=list(re.finditer(r'(?m)^[ \t]*root[ \t]+([^;\s]+)[ \t]*;',text))
+    if len(roots)!=1: raise ValueError('需要唯一的站点 root 指令')
+    m=roots[0]
+    if not (m[1]=='/usr/share/nginx/html' or re.fullmatch('/usr/share/nginx/rgre-'+re.escape(domain)+'-[0-9a-f]{16}',m[1])):
+        raise ValueError('检测到自定义网站目录，未修改')
+    return text[:m.start(1)]+str(root)+text[m.end(1):]
+
+def write(path,data,mode):
+    with tempfile.NamedTemporaryFile(dir=path.parent,delete=False) as f:
+        tmp=Path(f.name)
+        f.write(data);f.flush();os.fchmod(f.fileno(),mode);os.fsync(f.fileno())
+    try: os.replace(tmp,path)
+    finally: tmp.unlink(missing_ok=True)
+
+def run(*cmd):subprocess.run(cmd,check=True)
+
+def publish(domain,conf,base,backups,html):
+    if conf.is_symlink() or not conf.is_file() or conf.stat().st_uid!=0:raise ValueError('请先确认 Nginx 配置')
+    original=conf.read_bytes()
+    root=base/('rgre-'+domain+'-'+hashlib.sha256(html).hexdigest()[:16])
+    modified=change(original.decode(),domain,root).encode()
+    run('nginx','-t')
+    run('systemctl','is-active','--quiet','nginx')
+    if not root.exists():
+        root.mkdir(mode=0o700)
+        write(root/'index.html',html,0o644)
+        root.chmod(0o755)
+    elif root.is_symlink() or (root/'index.html').is_symlink() or (root/'index.html').read_bytes()!=html:
+        raise ValueError('目标目录已有其他内容，停止覆盖')
+    if original==modified:
+        print('首页已安装',root);return
+    backups.mkdir(mode=0o700,parents=True,exist_ok=True)
+    backup=Path(tempfile.mkdtemp(prefix='site-',dir=backups))/conf.name
+    shutil.copy2(conf,backup)
+    print('原配置备份',backup,flush=True)
+    mode=conf.stat().st_mode&0o777
+    if conf.read_bytes()!=original:raise ValueError('配置已发生变化，请重新检查')
+    try:
+        write(conf,modified,mode)
+        run('nginx','-t')
+        run('systemctl','reload','nginx')
+    except BaseException:
+        write(conf,original,mode)
+        run('nginx','-t')
+        run('systemctl','reload','nginx')
+        raise
+    print('已更新静态首页',root)
+if __name__=='__main__':
+    html=PAGE.encode()
+    publish(sys.argv[1],Path(sys.argv[2]),Path('/usr/share/nginx'),Path(sys.argv[3]),html)
+RGRE_SITE
+}
+
 case ${1:-} in
+  --install-site)
+    (( $# == 2 )) || die '用法 --install-site DOMAIN'
+    require_root_debian
+    lock_config
+    install_site "$2"
+    ;;
   --tmux)
     shift
     (( $# )) || die '请指定需要执行的参数'
