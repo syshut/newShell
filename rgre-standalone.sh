@@ -3,7 +3,8 @@ set -Eeuo pipefail
 IFS=$'\n\t'
 umask 077
 
-VERSION="5.3.1"
+VERSION="5.4.0"
+DOWNLOAD_ADDRESS="" EXPECT_IP="" KEEP_PREVIEW=0
 SITE=""
 MIRRORS=ask
 CHANNEL=beta OFFLINE=0 IPV4=0 DIRECT=0 UPDATE_CORE=0
@@ -12,7 +13,6 @@ PEER_NAME=""
 LOCAL_TCP=0
 XHTTP_HOST=""
 ROLE="" BACKEND="" BACKEND_PORT=2023 PAIR="" PAIR_FILE=""
-SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 TEMPLATE_DIR=""
 
 XRAY_ROOT=${RGRE_XRAY_ROOT:-/usr/local/etc/xray}
@@ -28,14 +28,27 @@ BACKUP_ROOT=${RGRE_BACKUP_ROOT:-/var/backups/rgre}
 
 MODE="" DOMAIN="" PUBLIC_PORT="" REALITY_PORT="" XHTTP_PATH="" REMARKS=""
 CF_ACCOUNT_ID=${CF_Account_ID:-} CF_TOKEN=${CF_Token:-} ACME_EMAIL="" ADDRESS=""
+unset CF_Token CF_Account_ID
 DRY_RUN=0 ROTATE_SECRETS=0 ASSUME_YES=0 SKIP_PACKAGES=0
 STAGE="" BACKUP_DIR="" COMMITTED=0
+XRAY_WAS_ACTIVE=0 NGINX_WAS_ACTIVE=0
 
 log()  { printf '[INFO] %s\n' "$*" >&2; }
 warn() { printf '[WARN] %s\n' "$*" >&2; }
 die()  { printf '[ERROR] %s\n' "$*" >&2; exit 1; }
 on_err() { local rc=$?; printf '[ERROR] 第 %s 行执行失败（退出码 %s）。\n' "${BASH_LINENO[0]:-?}" "$rc" >&2; exit "$rc"; }
-cleanup() { [[ -n "$STAGE" && -d "$STAGE" ]] && rm -rf -- "$STAGE"; return 0; }
+cleanup() {
+  local rc=$?
+  trap - ERR EXIT
+  trap '' HUP INT TERM
+  set +e
+  if (( COMMITTED )); then
+    rollback
+    (( rc != 0 )) || rc=1
+  fi
+  if [[ -n $STAGE && -d $STAGE ]]; then rm -rf -- "$STAGE"; fi
+  exit "$rc"
+}
 trap on_err ERR
 trap cleanup EXIT
 
@@ -43,10 +56,14 @@ usage() {
   cat <<'EOF'
 用法：sudo ./rgre.sh [选项]
 
+  --self-test               离线自测，不安装、不重启、不读取现有服务配置
+  --export-client --pair-file FILE [--download-address HOST] [--expect-ip IPv4]
+                  [--remarks TEXT] [--format all|json|link]
+                            已部署 B 只读导出，默认从 B 的 REALITY serverName 取域名
   --install-site DOMAIN     仅部署内置静态云盘首页并重载 Nginx
   --site netdisk            正式部署后安装静态云盘首页
   --check-env [--port P] [--backend-port P]  只读检查双机环境，默认 443 和 2023
-  --install-deps [full|peer|network|preview]  仅补装基础依赖，默认 full
+  --install-deps [full|peer|network|preview|export|site]  仅补装基础依赖，默认 full
   peer bind --pair-file FILE             B 仅更新桥接 UUID
   peer list | check                     查看 A 的授权或校验配置
   peer add|export|rotate|remove NAME     节点管理，详见 peer --help
@@ -63,10 +80,13 @@ usage() {
   --path PATH               XHTTP 路径（默认 /xhttp）
   --remarks TEXT            分享链接备注
   --host DOMAIN             自有域名或双机 A 的 XHTTP Host，默认 cdn.加域名；B 自动继承
-  --address HOST            客户端连接地址；external 模式建议显式指定服务器 IP/域名
+  --address HOST            连接地址，保留旧版 B 的显式 IP 或域名
+  --download-address HOST   仅 B，默认为 B 域名，与 --address 二选一
+  --expect-ip IPv4          仅 B，核对本机解析仅返回指定的直连 IPv4
+  --keep-preview            仅配合 --dry-run，保留含测试凭据的临时目录
   --acme-email EMAIL        own 模式申请证书所需邮箱
   --cf-account-id ID        Cloudflare Account ID（也可使用环境变量）
-  --cf-token TOKEN          Cloudflare DNS API Token（推荐交互隐藏输入）
+  --cf-token TOKEN          兼容旧命令，可能泄露到历史及进程列表，建议交互输入
   --rotate-secrets          明确轮换 UUID、X25519 密钥及 Short ID
   --check-network           检查官方依赖并保留下载缓存（需要 root）
   --download-only           预下载 GitHub 依赖，不安装
@@ -78,7 +98,7 @@ usage() {
   --official-online         使用官方安装器在线下载，不复用核心包
   --update-xray             正式部署时显式更新已有 Xray
   --tmux                    作为首个参数在 tmux 中执行，需已安装 tmux
-  --dry-run                 仅在临时目录生成配置和分享链接，不安装或改系统
+  --dry-run                 临时生成配置和分享链接，默认自动清理，不安装
   --swap-auto               以物理内存的两倍为总 Swap 目标，仅补足差额
   --skip-packages           不自动安装 apt 依赖
   -y, --yes                 非交互确认
@@ -104,7 +124,13 @@ parse_args() {
       --path) need_arg "$@"; XHTTP_PATH=$2; shift 2 ;;
       --remarks) need_arg "$@"; REMARKS=$2; shift 2 ;;
       --host) need_arg "$@"; [[ -n $2 ]] || die 'Host 不能为空'; XHTTP_HOST=$2; shift 2 ;;
-      --address) need_arg "$@"; ADDRESS=$2; shift 2 ;;
+      --address|--download-address)
+        need_arg "$@"
+        [[ -n $2 && -z $ADDRESS && -z $DOWNLOAD_ADDRESS ]] || die '连接地址不能为空或重复，--address 与 --download-address 二选一'
+        if [[ $1 == --address ]]; then ADDRESS=$2; else DOWNLOAD_ADDRESS=$2; fi
+        shift 2 ;;
+      --expect-ip) need_arg "$@"; [[ -n $2 && -z $EXPECT_IP ]] || die '预期 IP 不能为空或重复'; EXPECT_IP=$2; shift 2 ;;
+      --keep-preview) KEEP_PREVIEW=1; shift ;;
       --acme-email) need_arg "$@"; ACME_EMAIL=$2; shift 2 ;;
       --cf-account-id) need_arg "$@"; CF_ACCOUNT_ID=$2; shift 2 ;;
       --cf-token) need_arg "$@"; CF_TOKEN=$2; shift 2 ;;
@@ -128,11 +154,18 @@ parse_args() {
   done
 }
 
-prompt() { local var=$1 text=$2 default=${3:-} value; [[ -n ${!var:-} ]] && return; read -r -p "$text${default:+ [$default]}: " value; printf -v "$var" '%s' "${value:-$default}"; }
-prompt_secret() { local var=$1 text=$2 value; [[ -n ${!var:-} ]] && return; read -r -s -p "$text: " value; printf '\n' >&2; printf -v "$var" '%s' "$value"; }
+prompt() { local var=$1 text=$2 default=${3:-} value; [[ -n ${!var:-} ]] && return
+  if (( ASSUME_YES )); then
+    [[ -n $default ]] || die "缺少参数 $var"
+    printf -v "$var" '%s' "$default"
+    return
+  fi
+  read -r -p "$text${default:+ [$default]}: " value; printf -v "$var" '%s' "${value:-$default}"; }
+prompt_secret() { local var=$1 text=$2 value; [[ -n ${!var:-} ]] && return; (( ! ASSUME_YES )) || die "缺少参数 $var"; read -r -s -p "$text: " value; printf '\n' >&2; printf -v "$var" '%s' "$value"; }
 
 collect_input() {
   if [[ -z "$MODE" ]]; then
+    (( ! ASSUME_YES )) || die "缺少 --mode"
     printf '1) 自有域名（Nginx + DNS-01 证书）\n2) 第三方 REALITY 目标\n' >&2
     printf '3) 双 VPS 自有目标（A 上行 / B 下行）\n' >&2
     local choice; read -r -p '请选择 [1/2/3]: ' choice
@@ -145,31 +178,42 @@ collect_input() {
       A) prompt BACKEND "B 可直连的 A 源站域名或 IPv4（不要填写 CDN）" ;;
       B)
         [[ -z $XHTTP_HOST ]] || die 'B 自动继承 A 的 Host，请删除 --host'
+        [[ -z $XHTTP_PATH && $BACKEND_PORT == 2023 && -z $BACKEND ]] || die 'B 从配对文件读取路径和后端，请去掉 --path、--backend、--backend-port'
+        ADDRESS=${DOWNLOAD_ADDRESS:-$ADDRESS}
         if [[ -n $PAIR_FILE ]]; then
-          [[ -f $PAIR_FILE && ! -L $PAIR_FILE ]] || die '配对文件必须是普通文件'
-          if (( ! DRY_RUN )); then
-            [[ $(stat -c '%u:%a' "$PAIR_FILE") =~ ^0:(400|600)$ ]] || die '请将配对文件设为 root 所有，权限 600'
+          if (( DRY_RUN )); then
+            [[ -f $PAIR_FILE && ! -L $PAIR_FILE ]] || die '配对文件必须是普通文件'
+            cp -- "$PAIR_FILE" "$STAGE/pair.tmp"
+          else
+            manager read-pair "$PAIR_FILE" >"$STAGE/pair.tmp"
           fi
-          PAIR=$(<"$PAIR_FILE")
-        else prompt_secret PAIR '粘贴 A 的单行配对 JSON'; fi
-        jq -se --argjson preview "$DRY_RUN" 'length==1 and (.[0] | .version==4 and (.bridge|test("^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$")) and (.sid|test("^[0-9a-fA-F]{16}$")) and ((.publicKey|test("^[A-Za-z0-9_-]{43}$")) or ($preview==1 and .publicKey=="DRY_RUN_PUBLIC_KEY")) and (.port|type=="number") and (.backendPort|type=="number") and .preview==$preview and (.uuid|test("^[a-fA-F0-9]{8}(-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}$")))' <<<"$PAIR" >/dev/null || die '无效的配对信息，预览配对只能用于预览'
-        BACKEND=$(jq -er .backend <<<"$PAIR"); BACKEND_PORT=$(jq -er .backendPort <<<"$PAIR")
-        XHTTP_HOST=$(jq -er 'if has("host") then .host else ("cdn." + .domain) end' <<<"$PAIR")
-        valid_domain "$XHTTP_HOST" || die "配对 Host 无效"
-        XHTTP_PATH=$(jq -er .path <<<"$PAIR")
-        valid_domain "$(jq -er .domain <<<"$PAIR")" && valid_host "$(jq -er .address <<<"$PAIR")" && valid_port "$(jq -er .port <<<"$PAIR")" || die 'A 的配对地址或端口无效'
+        else
+          prompt_secret PAIR '粘贴 A 的单行配对 JSON'
+          printf '%s' "$PAIR" >"$STAGE/pair.tmp"
+          unset PAIR
+        fi
+        manager unpack "$STAGE/pair.tmp" "$DRY_RUN" >"$STAGE/pair.fields"
+        local -a fields
+        mapfile -t fields <"$STAGE/pair.fields"
+        (( ${#fields[@]} == 4 )) || die "配对字段不完整"
+        BACKEND=${fields[0]}; BACKEND_PORT=${fields[1]}
+        XHTTP_HOST=${fields[2]}; XHTTP_PATH=${fields[3]}
         ;;
       *) die '角色必须为 A 或 B' ;;
     esac
     valid_host "$BACKEND" && valid_port "$BACKEND_PORT" || die 'A 后端地址或端口无效'
     MODE=own
   elif [[ -n $ROLE ]]; then die '--role 仅用于 dual 模式'; fi
+  if [[ $ROLE != B && ( -n $DOWNLOAD_ADDRESS || -n $EXPECT_IP || -n $PAIR_FILE ) ]]; then
+    die '--download-address、--expect-ip 和 --pair-file 仅供双机 B 使用'
+  fi
   if [[ "$MODE" == own ]]; then
     prompt DOMAIN "请输入自有域名（不含 www，如 example.com）"
   else
     prompt DOMAIN "请输入第三方 REALITY 目标域名（如 www.uclahealth.org）"
   fi
-  if [[ $ROLE == A && -z $ADDRESS && -t 0 && $DRY_RUN == 0 ]]; then
+  valid_domain "$DOMAIN" || die "域名格式无效"
+  if [[ $ROLE == A && -z $ADDRESS && -t 0 && $DRY_RUN == 0 && $ASSUME_YES == 0 ]]; then
     prompt ADDRESS "客户端上行地址（可填 CDN IP，回车直连）" "$DOMAIN"
   fi
   if [[ $MODE == own ]]; then
@@ -187,28 +231,25 @@ collect_input() {
   if [[ "$MODE" == own ]]; then
     prompt REALITY_PORT "REALITY 本地套接字编号（如 8443）" "8443"
     ADDRESS=${ADDRESS:-$DOMAIN}
-    if (( ! DRY_RUN )) && [[ ! -s "$SSL_DIR/$DOMAIN.fullchain.cer" || ! -s "$SSL_DIR/$DOMAIN.key" ]]; then
-      prompt ACME_EMAIL "ACME 邮箱"
-      prompt CF_ACCOUNT_ID "Cloudflare Account ID"
-      prompt_secret CF_TOKEN "Cloudflare DNS API Token"
-    fi
   else
     REALITY_PORT=0
     prompt ADDRESS "客户端实际连接的 VPS 地址（如 203.0.113.10 或 vps.example.com）"
   fi
 }
 
-valid_domain() { [[ $1 =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$ ]]; }
+valid_domain() { (( ${#1} <= 253 )) && [[ $1 =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$ ]]; }
 valid_port() { [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] && ((10#$1 <= 65535)); }
 valid_host() {
   valid_domain "$1" && return 0
   local a b c d
   [[ $1 =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
   IFS=. read -r a b c d <<<"$1"
+  [[ ! $1 =~ (^|\.)0[0-9] ]] || return 1
   ((10#$a<256 && 10#$b<256 && 10#$c<256 && 10#$d<256))
 }
 validate_input() {
   [[ "$MODE" == own || "$MODE" == external ]] || die '--mode 只能是 own 或 external'
+  if [[ $MODE == own && -z $ROLE && $LOCAL_TCP == 0 && $REALITY_PORT == 2023 ]]; then die 'Nginx 和 XHTTP 不能共用 uds2023.sock'; fi
   if [[ $ROLE == A ]]; then
     PEER_NAME=${PEER_NAME:-b1}
     [[ $PEER_NAME =~ ^[a-z][a-z0-9_-]{0,30}$ && $PEER_NAME != legacy ]] || die "无效的节点名称"
@@ -219,15 +260,20 @@ validate_input() {
   [[ $PUBLIC_PORT != 2013 ]] || die '2013 已用于本地 REALITY'
   if [[ -n $ROLE || $LOCAL_TCP == 1 ]]; then
     valid_port "$BACKEND_PORT" || die "后端端口无效"
-    grep -Fq 'peer-"+$name' "$TEMPLATE_DIR/dual.jq" || die "请使用 5.0 模板或放到空目录"
+    grep -Fq 'peer-"+$name' "$TEMPLATE_DIR/dual.jq" || die "双机模板不匹配，请检查 RGRE_TEMPLATE_DIR"
     [[ $BACKEND_PORT != "$PUBLIC_PORT" && $BACKEND_PORT != 2013 && $BACKEND_PORT != 80 ]] || die '后端端口冲突'
     [[ -f "$TEMPLATE_DIR/dual.jq" ]] || die "缺少双机模板 dual.jq"
   fi
   [[ "$MODE" != own ]] || valid_port "$REALITY_PORT" || die "Reality 端口无效：$REALITY_PORT"
   [[ "$MODE" != own || "$PUBLIC_PORT" != 80 ]] || die 'own 模式公网端口不能是 80（Nginx HTTP 跳转占用）'
   XHTTP_PATH="/${XHTTP_PATH#/}"
-  [[ $XHTTP_PATH =~ ^/[A-Za-z0-9._~/-]+$ && $XHTTP_PATH != */../* ]] || die "XHTTP 路径包含不允许的字符：$XHTTP_PATH"
+  [[ $XHTTP_PATH =~ ^/[A-Za-z0-9._~/-]+$ && $XHTTP_PATH != *//* && ! $XHTTP_PATH =~ /[.]{1,2}(/|$) ]] || die "XHTTP 路径包含不允许的字符：$XHTTP_PATH"
   valid_host "$ADDRESS" || die '客户端连接地址应为域名或 IPv4'
+  if [[ -n $EXPECT_IP ]]; then
+    manager dns "$ADDRESS" "$EXPECT_IP"
+  elif [[ $ROLE == B ]] && valid_domain "$ADDRESS"; then
+    log "下行域名 $ADDRESS 须直连 B，本次未核对解析，可指定 --expect-ip"
+  fi
   [[ -f "$TEMPLATE_DIR/config_server.json" && -f "$TEMPLATE_DIR/server.conf" ]] || die '缺少 templates 配套文件'
   jq -e 'type == "object" and (.inbounds|type == "array")' "$TEMPLATE_DIR/config_server.json" >/dev/null || die 'Xray 模板无效'
 }
@@ -243,15 +289,24 @@ require_root_debian() {
 
 # Profiles share command-to-package mappings. Never write to stdout here:
 # peer export uses stdout for credentials.
+apt_refresh() {
+  apt-get -o Acquire::Retries=2 -o APT::Update::Error-Mode=any update >&2 || {
+    warn 'APT 更新失败。若出现 403，请先检查 Debian、security 和 updates 镜像。未改写系统源或跳过签名校验。'
+    return 1
+  }
+}
+
 dependencies() {
   local IFS=' '
   local profile=$1 policy=$2 item cmd pkg
   local -a items=() missing=()
   case "$profile" in
-    peer) items=(python3 flock:util-linux) ;;
+    peer) items=(python3 openssl flock:util-linux runuser:util-linux) ;;
+    site) items=(python3 flock:util-linux) ;;
+    export) items=(python3 openssl flock:util-linux) ;;
     network) items=(flock:util-linux curl tar gzip python3 ca:ca-certificates) ;;
-    preview) items=(jq openssl) ;;
-    full) items=(runuser:util-linux flock:util-linux mkswap:util-linux swapon:util-linux ss:iproute2
+    preview) items=(jq openssl python3) ;;
+    full) items=(cmp:diffutils runuser:util-linux flock:util-linux mkswap:util-linux swapon:util-linux ss:iproute2
       curl tar gzip python3 ca:ca-certificates jq openssl socat unzip crontab:cron) ;;
     *) die "未知依赖组 $profile" ;;
   esac
@@ -278,7 +333,7 @@ dependencies() {
     [[ $answer =~ ^[yY]$ ]] || die '已取消'
   fi
   command -v apt-get >/dev/null || die '缺少 apt-get'
-  apt-get update >&2
+  apt_refresh
   DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${missing[@]}" >&2
   dependencies "$profile" readonly
 }
@@ -369,7 +424,7 @@ choose_mirrors() {
   fi
   if [[ $MIRRORS == ask ]]; then
     MIRRORS=0
-    if [[ -t 0 ]]; then
+    if [[ -t 0 && $ASSUME_YES == 0 ]]; then
       log 'GitHub 发行包优先直连。备选服务会看到下载地址和来源 IP，文件按官方 SHA256 校验。'
       read -r -p '直连失败时，是否依次使用 ghfast.top 和 gh-proxy.com？[y/N] ' answer || die '输入中断'
       if [[ ${answer,,} == y || ${answer,,} == yes ]]; then MIRRORS=1; fi
@@ -383,7 +438,7 @@ choose_mirrors() {
 }
 
 prepare_artifacts() {
-  python3 -I - "$STAGE" "$CHANNEL" "$OFFLINE" "$IPV4" "$1" "$MIRRORS" <<'RGRE_DOWNLOADS'
+  python3 -I -X utf8 - "$STAGE" "$CHANNEL" "$OFFLINE" "$IPV4" "$1" "$MIRRORS" <<'RGRE_DOWNLOADS'
 """Download verified Xray bundles. Never execute downloaded code in this module."""
 import hashlib,json,os,platform,re,shutil,subprocess,sys,tarfile,time,zipfile
 from pathlib import Path
@@ -490,8 +545,9 @@ def main(stage,channel,offline,ipv4,kind,root=Path('/var/cache/rgre'),mirrors=Fa
         p=fetch(name,['https://codeload.github.com/'+repo+'/tar.gz/refs/heads/'+branch,
           'https://github.com/'+repo+'/archive/refs/heads/'+branch+'.tar.gz'],lambda p:archive(p,expected))
         shutil.copyfile(p,stage/name)
-    source('XTLS/Xray-install','main','xray-install.tar.gz',['install-release.sh'])
-    extract_systemd(stage/'xray-install.tar.gz',stage/'install-release.sh')
+    if kind != 'acme':
+        source('XTLS/Xray-install','main','xray-install.tar.gz',['install-release.sh'])
+        extract_systemd(stage/'xray-install.tar.gz',stage/'install-release.sh')
     if kind=='official': return
     if kind!='external': source('acmesh-official/acme.sh','master','acme.tar.gz',['acme.sh','dnsapi/dns_cf.sh'])
     if kind=='acme': return
@@ -512,7 +568,9 @@ def main(stage,channel,offline,ipv4,kind,root=Path('/var/cache/rgre'),mirrors=Fa
             target=tmp
         else:
             target=cache/index
-            require(not target.is_symlink() and sha(target)==(cache/(index+'.sha256')).read_text().strip(),'离线索引校验失败')
+            stamp=cache/(index+'.sha256')
+            require(target.is_file() and stamp.is_file() and not target.is_symlink() and not stamp.is_symlink()
+                    and sha(target)==stamp.read_text().strip(),'离线索引缺失或校验失败')
         tag,a=choose(json.loads(target.read_bytes()),name,beta)
         log(repo,tag,name)
         digest=a['digest'][7:]
@@ -583,7 +641,7 @@ check_network() {
   download 'https://acme-v02.api.letsencrypt.org/directory' "$STAGE/acme.json"
   grep -q 'newOrder' "$STAGE/acme.json" || die 'ACME 目录无效'
   download 'https://api.cloudflare.com/client/v4/ips' "$STAGE/cf.json"
-  python3 -I -c 'import json,sys;sys.exit(0 if json.load(open(sys.argv[1])).get("success") is True else 1)' "$STAGE/cf.json"
+  python3 -I -X utf8 -c 'import json,sys;sys.exit(0 if json.load(open(sys.argv[1])).get("success") is True else 1)' "$STAGE/cf.json"
   log '预检通过。未安装软件，未验证 DNS 令牌、签发、APT 依赖和服务启动。'
 }
 
@@ -592,12 +650,12 @@ install_xray_if_needed() {
   local -a options=()
   if [[ -x "$XRAY_BIN" && $UPDATE_CORE == 0 ]]; then
     log '复用已有 Xray，如需更新请显式使用 --update-xray'
-    if [[ $MODE == own && ! -x $ACME_HOME/acme.sh ]]; then prepare_artifacts acme; fi
+    if [[ $MODE == own && ! -x $ACME_HOME/acme.sh && ( ! -s $SSL_DIR/$DOMAIN.fullchain.cer || ! -s $SSL_DIR/$DOMAIN.key ) ]]; then prepare_artifacts acme; fi
     return
   fi
   if (( DIRECT )); then
     prepare_artifacts official
-    if [[ $MODE == own && ! -x $ACME_HOME/acme.sh ]]; then prepare_artifacts acme; fi
+    if [[ $MODE == own && ! -x $ACME_HOME/acme.sh && ( ! -s $SSL_DIR/$DOMAIN.fullchain.cer || ! -s $SSL_DIR/$DOMAIN.key ) ]]; then prepare_artifacts acme; fi
     if [[ $CHANNEL == beta ]]; then options+=(--beta); fi
   else
     if [[ $MODE == external ]]; then kind=external; fi
@@ -631,19 +689,27 @@ write_secret() {
   if ((DRY_RUN)); then chmod 600 "$1" 2>/dev/null || true; else chmod 600 "$1"; fi
 }
 load_or_create_secrets() {
-  local target=$1 key_output
+  local target=$1 key_output id1 id2
   if ((DRY_RUN)); then mkdir -p "$target"; chmod 700 "$target" 2>/dev/null || true; else install -d -m 700 "$target"; fi
   if ((DRY_RUN == 0 && ROTATE_SECRETS == 0)) && [[ -s "$SECRETS_DIR/uuid" && -s "$SECRETS_DIR/reality_uuid" && -s "$SECRETS_DIR/private_key" && -s "$SECRETS_DIR/public_key" && -s "$SECRETS_DIR/short_id" ]]; then
-    cp -a "$SECRETS_DIR/." "$target/"
+    local item
+    for item in uuid reality_uuid private_key public_key short_id; do
+      [[ -f $SECRETS_DIR/$item && ! -L $SECRETS_DIR/$item ]] || die "凭据不是普通文件"
+      install -m 600 "$SECRETS_DIR/$item" "$target/$item"
+    done
     return
   fi
   if [[ -x "$XRAY_BIN" ]]; then
-    write_secret "$target/uuid" "$($XRAY_BIN uuid)"
-    write_secret "$target/reality_uuid" "$($XRAY_BIN uuid)"
-    key_output=$($XRAY_BIN x25519)
+    id1=$("$XRAY_BIN" uuid)
+    id2=$("$XRAY_BIN" uuid)
+    [[ -n $id1 && -n $id2 && $id1 != "$id2" ]] || die '无法生成独立 UUID'
+    write_secret "$target/uuid" "$id1"
+    write_secret "$target/reality_uuid" "$id2"
+    key_output=$("$XRAY_BIN" x25519)
     write_secret "$target/private_key" "$(awk -F ': ' '/PrivateKey/ {print $2}' <<<"$key_output")"
     write_secret "$target/public_key" "$(awk -F ': ' '/(Password|PublicKey)/ {print $2}' <<<"$key_output" | tail -n1)"
   else
+    ((DRY_RUN)) || die "实际部署缺少 Xray"
     # 仅供 --dry-run 结构测试，不可用于实际部署。
     write_secret "$target/uuid" '00000000-0000-4000-8000-000000000002'
     write_secret "$target/reality_uuid" '00000000-0000-4000-8000-000000000001'
@@ -655,20 +721,19 @@ load_or_create_secrets() {
 }
 
 render_xray() {
-  local out=$1 secrets=$2 target xver uuid reality_uuid private_key short_id field
-  uuid=$(read_secret_file "$secrets/uuid"); reality_uuid=$(read_secret_file "$secrets/reality_uuid")
-  private_key=$(read_secret_file "$secrets/private_key"); short_id=$(read_secret_file "$secrets/short_id")
+  local out=$1 secrets=$2 target xver short_id field
+  short_id=$(read_secret_file "$secrets/short_id")
   if [[ "$MODE" == own ]]; then target="/dev/shm/uds${REALITY_PORT}.sock"; xver=1; else target="${DOMAIN}:443"; xver=0; fi
   mkdir -p "$out"
-  MSYS2_ARG_CONV_EXCL="$XHTTP_PATH;$target" jq -e --arg domain "$DOMAIN" --arg path "$XHTTP_PATH" --arg uuid "$uuid" --arg reality_uuid "$reality_uuid" \
+  MSYS2_ARG_CONV_EXCL="$XHTTP_PATH;$target" jq -e --arg domain "$DOMAIN" --arg path "$XHTTP_PATH" --rawfile uuid "$secrets/uuid" --rawfile reality_uuid "$secrets/reality_uuid" \
     --rawfile keyfile "$secrets/private_key" --arg short_id "$short_id" --arg target "$target" \
     --argjson port "$PUBLIC_PORT" --argjson xver "$xver" '
       (.routing.rules[] | select(.inboundTag? | index("tunnel-in")) | select(.domain? != null) | .domain) = ["domain:" + $domain] |
       (.inbounds[] | select(.tag == "tunnel-in") | .port) = $port |
-      (.inbounds[] | select(.tag == "reality-in") | .settings.clients[0].id) = $reality_uuid |
+      (.inbounds[] | select(.tag == "reality-in") | .settings.clients[0].id) = ($reality_uuid|rtrimstr("\n")) |
       (.inbounds[] | select(.tag == "reality-in") | .streamSettings.realitySettings) |=
         (.target=$target | .xver=$xver | .serverNames=[$domain] | .privateKey=($keyfile|rtrimstr("\n")) | .shortIds=[$short_id]) |
-      (.inbounds[] | select(.tag == "xhttp-in") | .settings.clients[0].id) = $uuid |
+      (.inbounds[] | select(.tag == "xhttp-in") | .settings.clients[0].id) = ($uuid|rtrimstr("\n")) |
       (.inbounds[] | select(.tag == "xhttp-in") | .streamSettings.xhttpSettings.path) = $path
     ' "$TEMPLATE_DIR/config_server.json" >"$STAGE/combined.json"
   if [[ -n $ROLE || $LOCAL_TCP == 1 ]]; then
@@ -679,10 +744,10 @@ render_xray() {
       fi
       bridge=$(read_secret_file "$secrets/bridge_uuid")
     fi
-    printf '%s' "${PAIR:-null}" >"$STAGE/pair.tmp"
+    if [[ $ROLE != B ]]; then printf 'null' >"$STAGE/pair.tmp"; fi
     printf '%s' "$bridge" >"$STAGE/bridge.tmp"
     jq -e --arg name "$PEER_NAME" --arg role "${ROLE:-single}" --rawfile bridge "$STAGE/bridge.tmp" --argjson port "$BACKEND_PORT" --slurpfile pairing "$STAGE/pair.tmp" -f "$TEMPLATE_DIR/dual.jq" "$STAGE/combined.json" >"$STAGE/role.json"
-    rm -f "$STAGE/pair.tmp" "$STAGE/bridge.tmp"
+    rm -f "$STAGE/bridge.tmp"
 
     mv "$STAGE/role.json" "$STAGE/combined.json"
   fi
@@ -711,27 +776,8 @@ render_nginx() {
   ! grep -q '__[A-Z_]*__' "$out" || die 'Nginx 模板仍有未替换占位符'
 }
 
-urlencode() { printf '%s' "$1" | jq -sRr '@uri'; }
-make_share_link() {
-  local secrets=$1 uuid public_key short_id extra query host security sni
-  uuid=$(read_secret_file "$secrets/uuid"); public_key=$(read_secret_file "$secrets/public_key"); short_id=$(read_secret_file "$secrets/short_id")
-  if [[ "$MODE" == own ]]; then security=tls; sni="$DOMAIN"; host="$XHTTP_HOST"; else security=reality; sni="$DOMAIN"; host="$DOMAIN"; fi
-  local up_address=$ADDRESS up_port=$PUBLIC_PORT
-  if [[ $ROLE == A ]]; then
-    printf 'A 配对信息（复制 JSON 到 B）：\n'
-    local first="$secrets/bridge_uuid"
-    if (( ! DRY_RUN )); then first="$STAGE/first-bridge"; fi
-    MSYS2_ARG_CONV_EXCL='*' jq -cn --arg domain "$DOMAIN" --arg address "$ADDRESS" --argjson port "$PUBLIC_PORT" --arg path "$XHTTP_PATH" --arg backend "$BACKEND" --argjson bp "$BACKEND_PORT" --arg uuid "$uuid" --argjson preview "$DRY_RUN" --rawfile first "$first" --arg pk "$public_key" --arg sid "$short_id" --arg host "$host" --arg name "$PEER_NAME" '{version:4,peer:$name,host:$host,bridge:($first|rtrimstr("\n")),publicKey:$pk,sid:$sid,preview:$preview,domain:$domain,address:$address,port:$port,path:$path,backend:$backend,backendPort:$bp,uuid:$uuid}'
-    return
-  elif [[ $ROLE == B ]]; then
-    up_address=$(jq -er .address <<<"$PAIR"); up_port=$(jq -er .port <<<"$PAIR")
-    uuid=$(jq -er .uuid <<<"$PAIR"); sni=$(jq -er .domain <<<"$PAIR"); host="$XHTTP_HOST"
-  fi
-  extra=$(MSYS2_ARG_CONV_EXCL="$XHTTP_PATH" jq -cn --arg address "$ADDRESS" --argjson port "$PUBLIC_PORT" --arg path "$XHTTP_PATH" --arg host "$host" --arg sni "$DOMAIN" --arg pk "$public_key" --arg sid "$short_id" '{downloadSettings:{address:$address,port:$port,network:"xhttp",security:"reality",realitySettings:{serverName:$sni,publicKey:$pk,shortId:$sid,spiderX:"",fingerprint:"chrome"},xhttpSettings:{path:$path,host:$host,mode:"stream-up"}}}')
-  if [[ $ROLE == B ]]; then printf 'B 下载配置：\n%s\n' "$extra"; fi
-  query="encryption=none&security=$(urlencode "$security")&sni=$(urlencode "$sni")&fp=chrome&type=xhttp&host=$(urlencode "$host")&path=$(urlencode "$XHTTP_PATH")&mode=packet-up&extra=$(urlencode "$extra")"
-  if [[ $security == reality ]]; then query+="&pbk=$(urlencode "$public_key")&sid=$(urlencode "$short_id")"; else query+='&alpn=h3%2Ch2'; fi
-  printf '分享链接：vless://%s@%s:%s?%s#%s\n' "$uuid" "$up_address" "$up_port" "$query" "$(urlencode "$REMARKS")"
+render_share() {
+  manager render "$STAGE" "$MODE" "$ROLE" "$ADDRESS" "$XHTTP_HOST" "$BACKEND" "$PEER_NAME" "$REMARKS" "$DRY_RUN" >"$STAGE/share"
 }
 
 backup_path() { local src=$1 name=$2; if [[ -e "$src" ]]; then cp -a "$src" "$BACKUP_DIR/$name"; fi; }
@@ -748,7 +794,7 @@ rollback() {
   ((COMMITTED == 1)) || return 0
   warn "验证或启动失败，正在从 $BACKUP_DIR 回滚"
   local f
-  for f in log routing inbounds outbounds policy; do rm -f -- "$XRAY_CONFIG_DIR/$f.json"; done
+  for f in log routing inbounds outbounds policy; do rm -f -- "$XRAY_CONFIG_DIR/$f.json" "$XRAY_CONFIG_DIR/.$f.next"; done
   for f in uuid reality_uuid private_key public_key short_id bridge_uuid rgre-role uplink.json; do rm -f -- "$SECRETS_DIR/$f"; done
   [[ -d "$BACKUP_DIR/xray-confs" ]] && cp -a "$BACKUP_DIR/xray-confs/." "$XRAY_CONFIG_DIR/"
   [[ -d "$BACKUP_DIR/secrets" ]] && cp -a "$BACKUP_DIR/secrets/." "$SECRETS_DIR/"
@@ -756,10 +802,15 @@ rollback() {
   if [[ "$MODE" == own ]]; then
     if [[ -f "$BACKUP_DIR/nginx-reality.conf" ]]; then cp -a "$BACKUP_DIR/nginx-reality.conf" "$NGINX_CONF"; else rm -f -- "$NGINX_CONF"; fi
   fi
-  systemctl daemon-reload || true; systemctl restart xray || true
-  [[ "$MODE" == own ]] && systemctl restart nginx || true
+  systemctl daemon-reload || warn '回滚后刷新 systemd 失败'
+  restore_service xray "$XRAY_WAS_ACTIVE"
+  if [[ $MODE == own ]]; then restore_service nginx "$NGINX_WAS_ACTIVE"; fi
 }
-rollback_on_err() { local rc=$?; trap - ERR; rollback; exit "$rc"; }
+restore_service() {
+  local action=stop
+  if (( $2 )); then action=restart; fi
+  systemctl "$action" "$1" || warn "回滚后请核对 $1 服务和备份目录 $BACKUP_DIR"
+}
 
 install_nginx() {
   if command -v nginx >/dev/null; then
@@ -767,6 +818,7 @@ install_nginx() {
     return
   fi
   ((SKIP_PACKAGES == 0)) || die 'own 模式需要 Nginx'
+  apt_refresh
   DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gnupg debian-archive-keyring
   local key_tmp="$STAGE/nginx_signing.key" keyring=/usr/share/keyrings/nginx-archive-keyring.gpg fingerprint
   download 'https://nginx.org/keys/nginx_signing.key' "$key_tmp"
@@ -784,24 +836,44 @@ install_nginx() {
   printf 'deb [signed-by=%s] https://nginx.org/packages/mainline/debian %s nginx\n' "$keyring" "$VERSION_CODENAME" >/etc/apt/sources.list.d/nginx.list
   printf 'Package: *\nPin: origin nginx.org\nPin: release o=nginx\nPin-Priority: 900\n' >/etc/apt/preferences.d/99nginx
   chmod 644 /etc/apt/sources.list.d/nginx.list /etc/apt/preferences.d/99nginx
-  apt-get update
+  apt_refresh
   DEBIAN_FRONTEND=noninteractive apt-get install -y nginx
   nginx -V 2>&1 | grep -q -- '--with-http_v3_module' || die '安装的 Nginx 未启用 HTTP/3 模块'
 }
+verify_certificate() {
+  local chain="$SSL_DIR/$DOMAIN.fullchain.cer" key="$SSL_DIR/$DOMAIN.key"
+  openssl x509 -in "$chain" -noout -checkend 0 >/dev/null || die '证书过期或无法读取，请先续期'
+  openssl verify -purpose sslserver -verify_hostname "$DOMAIN" -untrusted "$chain" "$chain" >/dev/null || die '域名或证书链校验失败，请先核对本机时间、CA 和 fullchain'
+  openssl x509 -in "$chain" -pubkey -noout >"$STAGE/cert.pub"
+  openssl pkey -in "$key" -passin pass: -pubout >"$STAGE/key.pub"
+  cmp -s "$STAGE/cert.pub" "$STAGE/key.pub" || die '证书与私钥不匹配'
+}
+
 issue_certificate() {
   install -d -m 700 "$SSL_DIR"
-  if [[ -s "$SSL_DIR/$DOMAIN.fullchain.cer" && -s "$SSL_DIR/$DOMAIN.key" ]]; then log '复用现有证书'; return; fi
+  if [[ -s "$SSL_DIR/$DOMAIN.fullchain.cer" && -s "$SSL_DIR/$DOMAIN.key" ]]; then
+    verify_certificate
+    log '复用已核对的证书'
+    return
+  fi
   [[ -n "$ACME_EMAIL" && -n "$CF_ACCOUNT_ID" && -n "$CF_TOKEN" ]] || die '申请证书需要 ACME 邮箱和 Cloudflare 凭据'
   if [[ ! -x "$ACME_HOME/acme.sh" ]]; then
     fetch_acme_source
     (cd "$STAGE/acme-src" && sh ./acme.sh --install --home "$ACME_HOME" --accountemail "$ACME_EMAIL")
-    [[ -x "$ACME_HOME/acme.sh" ]] || die 'acme.sh 安装失败' 
+    [[ -x "$ACME_HOME/acme.sh" ]] || die 'acme.sh 安装失败'
   fi
   chmod 700 "$ACME_HOME"; export CF_Account_ID="$CF_ACCOUNT_ID" CF_Token="$CF_TOKEN"
   "$ACME_HOME/acme.sh" --set-default-ca --server letsencrypt
-  "$ACME_HOME/acme.sh" --issue --dns dns_cf -d "$DOMAIN" -d "*.$DOMAIN" --keylength ec-384
+  local rc=0
+  "$ACME_HOME/acme.sh" --issue --dns dns_cf -d "$DOMAIN" -d "*.$DOMAIN" --keylength ec-384 || rc=$?
+  case $rc in
+    0) ;;
+    2) log 'acme.sh 跳过签发，将尝试安装并校验已有证书' ;;
+    *) die "证书申请失败（$rc）" ;;
+  esac
   "$ACME_HOME/acme.sh" --install-cert -d "$DOMAIN" --ecc --cert-file "$SSL_DIR/$DOMAIN.cer" --key-file "$SSL_DIR/$DOMAIN.key" --fullchain-file "$SSL_DIR/$DOMAIN.fullchain.cer" --reloadcmd 'if systemctl is-active --quiet nginx; then nginx -t && systemctl reload nginx; fi'
-  chmod 600 "$SSL_DIR/$DOMAIN.key"; unset CF_Account_ID CF_Token
+  chmod 600 "$SSL_DIR/$DOMAIN.key"; unset CF_Account_ID CF_Token CF_TOKEN
+  verify_certificate
 }
 
 commit_and_validate() {
@@ -817,10 +889,11 @@ commit_and_validate() {
   esac
   command -v runuser >/dev/null || die "Missing runuser (util-linux)"
   prepare_backup
+  if systemctl is-active --quiet xray; then XRAY_WAS_ACTIVE=1; fi
+  if [[ $MODE == own ]] && systemctl is-active --quiet nginx; then NGINX_WAS_ACTIVE=1; fi
   COMMITTED=1
-  trap rollback_on_err ERR
   trap '' HUP
-  trap 'trap - ERR INT TERM; rollback; exit 130' INT TERM
+  trap 'exit 130' INT TERM
   install -d -o root -g "$svc_group" -m 750 "$XRAY_ROOT" "$XRAY_CONFIG_DIR"
   install -d -m 755 "$DROPIN_DIR"
   local f
@@ -830,7 +903,7 @@ commit_and_validate() {
   done
   if [[ $ROLE == A ]]; then
     jq -cn --arg backend "$BACKEND" --arg address "$ADDRESS" --arg host "$XHTTP_HOST" '{backend:$backend,address:$address,host:$host}' >"$STAGE/secrets/uplink.json"
-    mv "$STAGE/secrets/bridge_uuid" "$STAGE/first-bridge"
+    rm -f -- "$STAGE/secrets/bridge_uuid"
   fi
   if ((ROTATE_SECRETS)); then rm -f -- "$SECRETS_DIR/bridge_uuid"; fi
   write_secret "$STAGE/secrets/rgre-role" "${ROLE:-$MODE}"
@@ -841,9 +914,10 @@ ExecStart=
 ExecStart=$XRAY_BIN run -confdir $XRAY_CONFIG_DIR
 EOF
   if [[ "$MODE" == own ]]; then
-    install -d -m 755 "$(dirname "$NGINX_CONF")" "$WEB_ROOT"
+    install -d -m 755 "$(dirname "$NGINX_CONF")"
+    if [[ ! -d $WEB_ROOT ]]; then install -d -m 755 "$WEB_ROOT"; fi
     install -m 644 "$STAGE/reality.conf" "$NGINX_CONF"
-    if [[ ! -e "$WEB_ROOT/index.html" ]]; then
+    if [[ $WEB_ROOT == /usr/share/nginx/html && ! -e "$WEB_ROOT/index.html" && ! -L "$WEB_ROOT/index.html" ]]; then
       printf '%s\n' '<!doctype html><title>Welcome</title><h1>Welcome</h1>' >"$WEB_ROOT/index.html"
       chmod 644 "$WEB_ROOT/index.html"
     fi
@@ -853,13 +927,15 @@ EOF
   systemctl daemon-reload
   systemctl enable xray >/dev/null
   systemctl restart xray
-  if [[ "$MODE" == own ]]; then systemctl enable nginx >/dev/null; systemctl reload nginx || systemctl restart nginx; fi
+  if [[ $MODE == own ]]; then
+    systemctl enable nginx >/dev/null
+    if systemctl is-active --quiet nginx; then systemctl reload nginx; else systemctl start nginx; fi
+  fi
   sleep 1
   systemctl is-active --quiet xray
   if [[ "$MODE" == own ]]; then systemctl is-active --quiet nginx; fi
   COMMITTED=0
   trap - INT TERM HUP
-  trap on_err ERR
 }
 
 configure_swap() (
@@ -906,7 +982,10 @@ main() {
   fi
   SWAP_AUTO=0
   parse_args "$@"
+  [[ $WEB_ROOT =~ ^/[A-Za-z0-9_./-]+$ && $WEB_ROOT != *"/../"* ]] || die "无效的静态网站目录"
+  (( ! KEEP_PREVIEW || DRY_RUN )) || die '--keep-preview 仅配合 --dry-run'
   (( ! (OFFLINE && DIRECT) )) || die '--offline 和 --official-online 不能同时使用'
+  if [[ $MIRRORS == 1 ]] && (( OFFLINE || DIRECT )); then die '镜像参数与离线或官方在线模式冲突'; fi
   if ((DRY_RUN)); then
     dependencies preview readonly
   else
@@ -924,26 +1003,20 @@ main() {
   if ((DRY_RUN)); then
     load_or_create_secrets "$STAGE/secrets"; render_xray "$STAGE/confs" "$STAGE/secrets"
     if [[ "$MODE" == own ]]; then render_nginx "$STAGE/reality.conf"; fi
-    log "非破坏性生成成功：$STAGE"
-    find "$STAGE/confs" -type f -maxdepth 1 -print >&2
-    make_share_link "$STAGE/secrets"
-    STAGE=""; return
-  fi
-  [[ $XRAY_ROOT == /* && $XRAY_ROOT != / && ! -L $XRAY_CONFIG_DIR && ! -L $SECRETS_DIR ]] || die '拒绝不安全的目录'
-  if compgen -G "$XRAY_CONFIG_DIR/*.json" >/dev/null; then
-    [[ ! -s $SECRETS_DIR/uplink.json ]] || die "已登记 A，禁止用安装流程重建"
-    [[ $ROLE != A ]] || die "A 已有配置，请改用 peer 子命令。不会重建 A。"
-    [[ -s "$SECRETS_DIR/rgre-role" ]] || die "发现旧版或手工部署的配置，未覆盖。请使用新主机测试。"
-    [[ $(<"$SECRETS_DIR/rgre-role") == "${ROLE:-$MODE}" ]] || die "已有配置角色不同，停止覆盖"
-    if (( ! ROTATE_SECRETS )); then
-      local item required=(uuid reality_uuid private_key public_key short_id)
-  
-      for item in "${required[@]}"; do [[ -s "$SECRETS_DIR/$item" ]] || die "凭据不完整，停止覆盖"; done
+    render_share
+    cat "$STAGE/share"
+    if (( KEEP_PREVIEW )); then
+      log "预览目录含测试凭据，用后请清理 $STAGE"
+      STAGE=""
+    else
+      log "预览完成，自动清理临时目录"
     fi
-    local file
-    for file in "$XRAY_CONFIG_DIR"/*; do
-      case "${file##*/}" in log.json|policy.json|inbounds.json|outbounds.json|routing.json) ;; *) die "配置目录有其他文件，停止覆盖" ;; esac
-    done
+    return 0
+  fi
+  [[ $XRAY_ROOT == /* && $XRAY_ROOT != / ]] || die '拒绝不安全的目录'
+  check_existing
+  if [[ $MODE == own && -f $NGINX_CONF ]]; then
+    preserve_web_root
   fi
   ports_check || die '检测到端口冲突，未停止任何服务'
   if ((ASSUME_YES == 0)); then
@@ -951,22 +1024,71 @@ main() {
     read -r -p '即将安装依赖服务并配置证书，继续？[y/N] ' confirm
     [[ $confirm =~ ^[Yy]$ ]] || die '已取消'
   fi
+  if [[ $MODE == own && ( ! -s $SSL_DIR/$DOMAIN.fullchain.cer || ! -s $SSL_DIR/$DOMAIN.key ) ]]; then
+    prompt ACME_EMAIL "ACME 邮箱"
+    prompt CF_ACCOUNT_ID "Cloudflare Account ID"
+    prompt_secret CF_TOKEN "Cloudflare DNS API Token"
+  fi
   configure_swap
   install_xray_if_needed
   if [[ "$MODE" == own ]]; then install_nginx; issue_certificate; renewal_status; fi
-  load_or_create_secrets "$STAGE/secrets"; render_xray "$STAGE/confs" "$STAGE/secrets"
+  load_or_create_secrets "$STAGE/secrets"
+  render_xray "$STAGE/confs" "$STAGE/secrets"
   if [[ "$MODE" == own ]]; then render_nginx "$STAGE/reality.conf"; fi
-  if ((ASSUME_YES == 0)); then local answer; read -r -p '将备份并应用配置，继续？[y/N] ' answer; [[ $answer =~ ^[Yy]$ ]] || die '已取消'; fi
   "$XRAY_BIN" run -test -confdir "$STAGE/confs"
+  render_share
+  if ((ASSUME_YES == 0)); then
+    local answer
+    read -r -p '将备份并应用配置，继续？[y/N] ' answer
+    [[ $answer =~ ^[Yy]$ ]] || die '已取消'
+  fi
   commit_and_validate
   if [[ $SITE == netdisk ]]; then install_site "$DOMAIN" || warn "服务已部署，首页更新失败，可单独重试 --install-site"; fi
   printf '部署完成。备份：%s\n' "$BACKUP_DIR"
-  make_share_link "$SECRETS_DIR"
+  cat "$STAGE/share"
+}
+
+preserve_web_root() {
+  local current
+  current=$(awk '$1=="root" { sub(/;.*/,"",$2); print $2 }' "$NGINX_CONF")
+  [[ $current =~ ^/[A-Za-z0-9_./-]+$ && -d $current && ! -L $current ]] || die '无法识别已有站点目录，未覆盖 Nginx'
+  [[ $current == "$WEB_ROOT" ]] && return 0
+  if [[ $current == "/usr/share/nginx/rgre-$DOMAIN-"* && ${current##*-} =~ ^[a-f0-9]{16}$ && -z ${RGRE_WEB_ROOT:-} ]]; then
+    WEB_ROOT=$current
+    log "保留原站点目录 $WEB_ROOT"
+  else
+    die '检测到自定义站点目录，请核对后显式设置相同的 RGRE_WEB_ROOT'
+  fi
+}
+
+check_existing() {
+  local file
+  for file in "$XRAY_ROOT" "$XRAY_CONFIG_DIR" "$SECRETS_DIR" "$SSL_DIR" "$DROPIN_DIR" "$NGINX_CONF" "$DROPIN_DIR/zz-rgre-multi-conf.conf"; do
+    [[ ! -L $file ]] || die "拒绝向符号链接写入 $file"
+  done
+  [[ ! -e $SECRETS_DIR/uplink.json ]] || die "已登记 A，请使用 peer 子命令"
+  if [[ -d $SECRETS_DIR ]]; then
+    for file in "$SECRETS_DIR"/*; do [[ ! -L $file ]] || die "凭据目录包含符号链接"; done
+  fi
+  if [[ -d $XRAY_CONFIG_DIR && -n $(find "$XRAY_CONFIG_DIR" -mindepth 1 -maxdepth 1 -print -quit) ]]; then
+    [[ $ROLE != A ]] || die "A 已有配置，请改用 peer 子命令。不会重建 A。"
+    [[ -s "$SECRETS_DIR/rgre-role" ]] || die "发现旧版或手工部署的配置，未覆盖。请使用新主机测试。"
+    [[ $(<"$SECRETS_DIR/rgre-role") == "${ROLE:-$MODE}" ]] || die "已有配置角色不同，停止覆盖"
+    if (( ! ROTATE_SECRETS )); then
+      local item required=(uuid reality_uuid private_key public_key short_id)
+
+      for item in "${required[@]}"; do [[ -s "$SECRETS_DIR/$item" ]] || die "凭据不完整，停止覆盖"; done
+    fi
+    manager check-files "$XRAY_CONFIG_DIR"
+  elif [[ -s $SECRETS_DIR/rgre-role ]]; then
+    die '存在角色登记但配置目录为空，请先核对备份'
+  fi
 }
 
 prepare_templates() {
-  local d=${RGRE_TEMPLATE_DIR:-$SCRIPT_DIR}
-  if [[ -e $d/config_server.json || -e $d/server.conf || -e $d/dual.jq ]]; then
+  local d=${RGRE_TEMPLATE_DIR:-}
+  if [[ -n $d ]]; then
+    [[ $d == /* && -d $d ]] || die 'RGRE_TEMPLATE_DIR 请指定可信模板的绝对目录'
     TEMPLATE_DIR=$d
     log "使用本地模板 $d"
     jq -e '([.inbounds[].tag] == ["tunnel-in","reality-in","xhttp-in"])' "$d/config_server.json" >/dev/null || die "旧模板或本地文件不完整，请使用同一版本的配套文件"
@@ -1200,11 +1322,11 @@ else error("invalid role or pair") end
 RGRE_TEMPLATE
 }
 
-peer_manager() {
+manager() {
   command -v python3 >/dev/null || die "节点管理需要 python3"
-  python3 -I /dev/fd/3 "$@" 3<<'RGRE_PEERS'
+  python3 -I -X utf8 /dev/fd/3 "$@" 3<<'RGRE_MANAGER'
 """Manage the live bridge ACL. No separate database of UUIDs."""
-import argparse, base64, ipaddress, json, os, re, shutil, signal, subprocess
+import argparse, base64, ipaddress, json, os, re, signal, stat, subprocess
 import sys, tempfile, time, uuid
 from pathlib import Path
 
@@ -1230,6 +1352,8 @@ def unique(seq):
     return a[0]
 
 def endpoint(x, dns=False):
+    if not isinstance(x, str) or not x.isascii():
+        return False
     try:
         ipaddress.IPv4Address(x)
         return not dns
@@ -1237,6 +1361,7 @@ def endpoint(x, dns=False):
         return len(x)<=253 and re.fullmatch(r"(?i)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}",x)
 
 def public(key):
+    require(re.fullmatch(r"[A-Za-z0-9_-]{43}",key),"X25519 私钥格式错误")
     raw=base64.urlsafe_b64decode(key+"=")
     require(len(raw)==32,"X25519 私钥格式错误")
     der=bytes.fromhex("302e020100300506032b656e04220420")+raw
@@ -1276,7 +1401,7 @@ class Uplink:
     def change(self, op, name):
         require(re.fullmatch(NAME,name),"名称请使用字母开头的 1–31 位字母、数字、下划线或短横线")
         if op=='add':
-            require(name not in self.users and name!='legacy',"节点已存在或名称保留")
+            require(name not in self.users and name!='legacy',"节点已存在或名称保留。如曾中断，请先 peer list，再用 peer export 导出已有节点")
             c=dict(id=str(uuid.uuid4()),email='peer-'+name+'@relay.invalid',flow='')
             self.clients.append(c)
             self.users[name]=c
@@ -1296,7 +1421,8 @@ class Uplink:
         domain=unique(self.real["serverNames"])
         require(endpoint(domain,True) and endpoint(profile["address"]) and endpoint(profile["backend"]) and endpoint(profile["host"],True),"上行地址或 Host 无效")
         return dict(version=4,preview=int(preview),peer=name,bridge=self.users[name]['id'],
-                    publicKey=public(self.real['privateKey']),sid=unique(self.real["shortIds"]),
+                    publicKey=("DRY_RUN_PUBLIC_KEY" if preview and self.real['privateKey']=="DRY_RUN_PRIVATE_KEY"
+                               else public(self.real['privateKey'])),sid=unique(self.real["shortIds"]),
                     domain=domain,port=self.entry["port"],backendPort=self.port,
                     uuid=unique(self.xr["settings"]["clients"])["id"],
                     path=self.xr["streamSettings"]["xhttpSettings"]["path"],**profile)
@@ -1373,12 +1499,17 @@ def apply_changes(a,paths,files,profile=None):
             files[PROFILE]=dump(profile)
         if hasattr(signal,'SIGHUP'):
             signal.signal(signal.SIGHUP,signal.SIG_IGN)
-        commit(files)
+        def activate():
+            user=subprocess.check_output(['systemctl','show','-p','User','--value','xray'],text=True).strip() or 'root'
+            group=subprocess.check_output(['systemctl','show','-p','Group','--value','xray'],text=True).strip()
+            cmd=['runuser','-u',user]
+            if group:
+                cmd+=['-g',group]
+            run(*cmd,'--',XRAY,'run','-test','-confdir',str(CONF))
+            restart()
+        commit(files,activate)
 
-def bind(data,pair):
-    require(pair['version']==4 and pair['preview']==0,"仅接受正式配对")
-    bridge=str(uuid.UUID(pair['bridge']))
-    require(bridge!=pair['uuid'],"不能复用客户端身份")
+def bridge_user(data,pair):
     incoming=unique(i for i in data['inbounds'] if i.get('tag')=='bridge-in')
     require(incoming['listen']=='127.0.0.1' and incoming['port']==pair['backendPort']==incoming['settings']['port'],"后端端口不同")
     out=unique(o for o in data['outbounds'] if o.get('tag')=='bridge-to-a')
@@ -1386,13 +1517,43 @@ def bind(data,pair):
     dest=unique(out['settings']['vnext'])
     r=out['streamSettings']['realitySettings']
     require((dest['address'],dest['port'],r['serverName'],r.get('password',r.get('publicKey')),r['shortId'])==
-            (pair['backend'],pair['port'],pair['domain'],pair['publicKey'],pair['sid']),"A 的目标或密钥不一致，拒绝仅改 UUID")
-    user=unique(dest['users'])
+            (pair['backend'],pair['port'],pair['domain'],pair['publicKey'],pair['sid']),"A 的目标或密钥与 B 的桥接配置不一致，请核对配对文件")
+    return unique(dest["users"])
+
+
+def bind(data,pair):
+    require(pair['version']==4 and pair['preview']==0,"仅接受正式配对")
+    bridge=str(uuid.UUID(pair['bridge']))
+    require(bridge!=str(uuid.UUID(pair["uuid"])),"不能复用客户端身份")
+    user=bridge_user(data,pair)
     require(user['id']!=bridge,"当前已经使用该桥接身份")
     user['id']=bridge
 
+def load_config(folder):
+    require(folder.is_dir() and not folder.is_symlink(),'配置目录不存在或是符号链接')
+    paths=list(folder.iterdir())
+    extras=[p.name for p in paths if not p.is_file() or p.is_symlink() or p.name not in {'routing.json','outbounds.json','inbounds.json','policy.json','log.json'}]
+    require(not extras,'配置目录有额外条目，请核对 '+repr(extras))
+    require(len(paths)==5,"需要完整的五个配置文件")
+    data={}
+    for p in paths:
+        part=json.loads(p.read_bytes())
+        require(list(part)==[p.stem],"仅支持每个文件一个同名配置段")
+        data.update(part)
+    return data,paths
+
+
+def read_pair(path):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+        st = os.fstat(f.fileno())
+        require(stat.S_ISREG(st.st_mode) and st.st_uid == 0 and
+                stat.S_IMODE(st.st_mode) in (0o400, 0o600) and 0 < st.st_size <= 65536,
+                "配对文件须由 root 持有，权限为 400 或 600，最大 64 KiB")
+        return json.loads(f.read(65537))
+
+
 def main():
-    ap=argparse.ArgumentParser(prog='rgre.sh peer')
+    ap=argparse.ArgumentParser(prog='rgre.sh peer',allow_abbrev=False)
     ap.add_argument('op',choices=['bind','list','add','remove','rotate','export','check'])
     ap.add_argument('--pair-file',type=Path)
     ap.add_argument('name',nargs='?',type=str.lower)
@@ -1404,18 +1565,9 @@ def main():
     require(bool(a.pair_file)==(a.op=='bind'),'只有 bind 必须传 --pair-file')
     require((a.op in ['bind','list','check'])==(a.name is None),'请核对节点名是否需要')
     require(not (a.op in ('list','check','bind','remove') and any([a.backend,a.host,a.address])),"该命令不接受上行地址选项")
-    require(CONF.is_dir() and not CONF.is_symlink(),'配置目录不存在或是符号链接')
-    paths=list(CONF.iterdir())
-    extras=[p.name for p in paths if not p.is_file() or p.is_symlink() or p.name not in {'routing.json','outbounds.json','inbounds.json','policy.json','log.json'}]
-    require(not extras,'配置目录有额外条目，请核对 '+repr(extras))
-    data={}
-    for p in paths:
-        part=json.loads(p.read_bytes())
-        require(list(part)==[p.stem],"仅支持每个文件一个同名配置段")
-        data.update(part)
+    data,paths=load_config(CONF)
     if a.op=='bind':
-        require(a.pair_file.is_file() and not a.pair_file.is_symlink() and not (a.pair_file.stat().st_mode & 0o077),"请使用普通配对文件并设置 chmod 600")
-        bind(data,json.loads(a.pair_file.read_bytes()))
+        bind(data,read_pair(a.pair_file))
         apply_changes(a,paths,{CONF/'outbounds.json':dump({'outbounds':data['outbounds']})})
         return
     up=Uplink(data)
@@ -1444,26 +1596,225 @@ def main():
     if pair:
         print(json.dumps(pair,separators=(',',':')))
 
-if __name__=='__main__':
+"""Create client links from the rendered configuration or an existing B installation."""
+import argparse
+import ipaddress
+import json
+import re
+import socket
+import sys
+from pathlib import Path
+from urllib.parse import quote, urlencode
+
+
+
+
+def compact(data):
+    return json.dumps(data, separators=(",", ":"))
+
+
+def port(value):
+    require(type(value) is int and 0 < value <= 65535, "无效的端口")
+    return value
+
+
+def checked_pair(pair, preview):
+    require(isinstance(pair, dict), "配对文件应为单个 JSON 对象")
+    require(type(pair["version"]) is int and pair["version"] == 4 and
+            type(pair["preview"]) is int and pair["preview"] == int(preview),
+            "请区分正式配对与预览配对，均需 version 4")
+    for key in ("uuid", "bridge"):
+        require(re.fullmatch(r"[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}", pair[key]),
+                "配对 UUID 格式错误")
+    require(pair["uuid"].lower() != pair["bridge"].lower(), "桥接和客户端不能共用 UUID")
+    require(re.fullmatch(r"[0-9a-fA-F]{16}", pair["sid"]) and
+            (re.fullmatch(r"[a-zA-Z0-9_-]{43}", pair["publicKey"]) or
+             (preview and pair["publicKey"] == "DRY_RUN_PUBLIC_KEY")), "配对密钥或 Short ID 无效")
+    port(pair["port"])
+    port(pair["backendPort"])
+    pair = dict(pair)
+    pair.setdefault("host", "cdn." + pair["domain"])
+    for key in ("domain", "host", "backend", "address"):
+        require(endpoint(pair[key], key in ("domain", "host")), "无效的配对字段 " + key)
+    path = pair["path"]
+    require(re.fullmatch(r"/[A-Za-z0-9._~/\-]+", path) and
+            not {".", "..", ""}.intersection(path.rstrip("/").split("/")[1:]) and path.strip("/"),
+            "配对路径不规范")
+    return pair
+
+
+def download_address(domain, override, expected=None, *, notify=True):
+    address = domain if override is None else override
+    require(endpoint(address), "下行地址请使用域名或 IPv4，不含协议、端口和路径")
+    if expected is not None:
+        require(endpoint(address, True), "--expect-ip 仅用于核对域名")
+        ip = str(ipaddress.IPv4Address(expected))
+        # Both managed public TCP listeners bind to 0.0.0.0. Do not ignore AAAA.
+        try:
+            answers = {row[4][0] for row in socket.getaddrinfo(
+                address, None, family=socket.AF_UNSPEC, type=socket.SOCK_STREAM)}
+        except socket.gaierror as e:
+            raise OSError(f"{address} 本机解析失败，请检查 DNS 或改用明确的直连 IP") from e
+        require(answers == {ip}, f"{address} 本机解析为 {sorted(answers)}，预期只有 {ip}。请核对 A、AAAA 和代理状态")
+        print(f"本机解析符合预期 {address} → {ip}，请在客户端网络复核", file=sys.stderr)
+    elif notify and endpoint(address, True):
+        print("下行域名须直连 B。本次未查 DNS，可用 --expect-ip 核对。", file=sys.stderr)
+    return address
+
+
+def tag(data, name):
+    return unique(i for i in data["inbounds"] if i.get("tag") == name)
+
+
+def make_client(data, address, remarks, *, pair=None, mode="own", host=None,
+                preview=False, expected=None, notify=True):
+    entry = tag(data, "tunnel-in")
+    inbound = tag(data, "reality-in")
+    real = inbound["streamSettings"]["realitySettings"]
+    domain = unique(real["serverNames"])
+    require(endpoint(domain, True), "REALITY serverName 无效")
+    down_port = port(entry["port"])
+    sid = unique(real["shortIds"])
+    require(re.fullmatch(r"[0-9a-fA-F]{16}", sid), "下行 Short ID 无效")
+    if pair is not None:
+        pair = checked_pair(pair, preview)
+        user = bridge_user(data, pair)
+        require(user["id"] == pair["bridge"], "该配对文件与 B 当前桥接身份不一致")
+        require(inbound["settings"]["fallbacks"][0]["dest"] == pair["backendPort"],
+                "B 回落端口与配对不一致")
+        address = download_address(domain, address, expected, notify=notify)
+        up, up_port, sni = pair["address"], pair["port"], pair["domain"]
+        client_id, path, host = pair["uuid"], pair["path"], pair["host"]
+    else:
+        up, up_port, sni = address, down_port, domain
+        xhttp = tag(data, "xhttp-in")
+        client_id = unique(xhttp["settings"]["clients"])["id"]
+        path = xhttp["streamSettings"]["xhttpSettings"]["path"]
+    key = real["privateKey"]
+    pub = "DRY_RUN_PUBLIC_KEY" if preview and key == "DRY_RUN_PRIVATE_KEY" else public(key)
+    extra = {"downloadSettings": {
+        "address": address, "port": down_port, "network": "xhttp", "security": "reality",
+        "realitySettings": dict(serverName=domain, publicKey=pub, shortId=sid,
+                                spiderX="", fingerprint="chrome"),
+        "xhttpSettings": dict(path=path, host=host, mode="stream-up")}}
+    security = "tls" if mode == "own" else "reality"
+    args = dict(encryption="none", security=security, sni=sni, fp="chrome",
+                type="xhttp", host=host, path=path, mode="packet-up", extra=compact(extra))
+    if security == "tls":
+        args["alpn"] = "h3,h2"
+    else:
+        args.update(pbk=pub, sid=sid)
+    query = urlencode(args, quote_via=quote)
+    return extra, f"vless://{client_id}@{up}:{up_port}?{query}#{quote(remarks, safe='')}"
+
+
+def output(extra, link, fmt):
+    if fmt == "all":
+        print("B 下载配置：\n" + compact(extra))
+    if fmt == "json":
+        print(compact(extra))
+    elif fmt == "link":
+        print(link)
+    else:
+        print("分享链接：" + link)
+
+
+def export_client():
+    ap = argparse.ArgumentParser(prog="rgre.sh --export-client", allow_abbrev=False)
+    ap.add_argument("--pair-file", type=Path, required=True)
+    group = ap.add_mutually_exclusive_group()
+    group.add_argument("--download-address")
+    group.add_argument("--address")
+    ap.add_argument("--expect-ip")
+    ap.add_argument("--remarks", default="rgre")
+    ap.add_argument("--format", choices=["all", "json", "link"], default="all")
+    a = ap.parse_args()
+    role = ROOT / "secrets" / "rgre-role"
+    require(not role.is_symlink() and role.read_text().strip() == "B", "仅适用于脚本已部署的 B")
+    data, _ = load_config(CONF)
+    pair = read_pair(a.pair_file)
+    address = a.download_address if a.download_address is not None else a.address
+    extra, link = make_client(data, address, a.remarks, pair=pair, expected=a.expect_ip)
+    output(extra, link, a.format)
+
+
+def render(stage, mode, role, address, host, backend, name, remarks, dry):
+    stage = Path(stage)
+    data, _ = load_config(stage / "confs")
+    preview = dry == "1"
+    if role == "A":
+        up = Uplink(data)
+        profile = dict(backend=backend, address=address, host=host)
+        pair = up.pair(name, profile, preview)
+        print("A 配对信息（复制 JSON 到 B）：")
+        print(compact(checked_pair(pair, preview)))
+        return
+    pair = json.loads((stage / "pair.tmp").read_bytes()) if role == "B" else None
+    extra, link = make_client(data, address, remarks, pair=pair, mode=mode, host=host, preview=preview, notify=False)
+    output(extra, link, "all" if role == "B" else "single")
+
+
+def unpack_pair(filename, dry):
+    pair = checked_pair(json.loads(Path(filename).read_bytes()), dry == "1")
+    for key in ("backend", "backendPort", "host", "path"):
+        print(pair[key])
+
+"""Private entry points called by the Bash wrapper."""
+import os
+import signal
+import subprocess
+import sys
+
+from pathlib import Path
+
+
+
+
+def dispatch():
+    command = sys.argv.pop(1)
+    if command == "peer":
+        main()
+    elif command == "export":
+        export_client()
+    elif command == "render":
+        render(*sys.argv[1:])
+    elif command == "unpack":
+        unpack_pair(*sys.argv[1:])
+    elif command == "dns":
+        download_address(None, sys.argv[1], sys.argv[2])
+    elif command == "check-files":
+        load_config(Path(sys.argv[1]))
+    elif command == "read-pair":
+        print(compact(read_pair(sys.argv[1])))
+    else:
+        raise ValueError("未知内部命令")
+
+
+if __name__ == "__main__":
     os.umask(0o077)
+
     def stop(*_):
         raise KeyboardInterrupt()
-    signal.signal(signal.SIGTERM,stop)
+
+    signal.signal(signal.SIGTERM, stop)
     try:
-        main()
-    except (ValueError,KeyError,TypeError,IndexError,AttributeError,OSError,subprocess.CalledProcessError,EOFError,KeyboardInterrupt) as e:
-        sys.exit("操作停止 "+str(e))
-RGRE_PEERS
+        dispatch()
+    except (KeyError, TypeError, IndexError, AttributeError, RecursionError):
+        sys.exit("操作停止：配置或配对字段缺失、重复或类型错误")
+    except (ValueError, OSError, subprocess.CalledProcessError, EOFError, KeyboardInterrupt) as e:
+        sys.exit("操作停止：" + str(e))
+RGRE_MANAGER
 }
 
 lock_config() {
   command -v flock >/dev/null || die "需要 util-linux 的 flock"
-  exec 9>/run/lock/rgre.lock
+  [[ ! -L /run/lock/rgre.lock ]] || die "拒绝使用符号链接锁文件"
+  exec 9>>/run/lock/rgre.lock
   flock -n 9 || die "已有 rgre 操作，请稍后重试"
 }
 
 install_site() {
-  python3 -I - "$1" "$NGINX_CONF" "$BACKUP_ROOT" <<'RGRE_SITE'
+  python3 -I -X utf8 - "$1" "$NGINX_CONF" "$BACKUP_ROOT" <<'RGRE_SITE'
 PAGE='<!DOCTYPE html>\n<html lang="zh-CN">\n<head>\n    <meta charset="UTF-8">\n    <meta name="viewport" content="width=device-width, initial-scale=1.0">\n    <meta http-equiv="X-UA-Compatible" content="ie=edge">\n    <title>云盘登录</title>\n    <style>\n        body, h1, label, input, button {\n            margin: 0;\n            padding: 0;\n            font-family: Arial, sans-serif;\n        }\n        body {\n            background-color: #f4f4f9;\n            display: flex;\n            justify-content: center;\n            align-items: center;\n            height: 100vh;\n        }\n        .login-container {\n            background-color: #fff;\n            padding: 30px;\n            border-radius: 10px;\n            box-shadow: 0 4px 8px rgba(0, 0, 0, 0.1);\n            width: 100%;\n            max-width: 400px;\n            text-align: center;\n        }\n        h1 {\n            font-size: 24px;\n            margin-bottom: 20px;\n        }\n        .input-group {\n            margin-bottom: 15px;\n            text-align: left;\n        }\n        .input-group label {\n            display: block;\n            font-size: 14px;\n            margin-bottom: 5px;\n        }\n        input {\n            width: 100%;\n            padding: 10px;\n            font-size: 14px;\n            border: 1px solid #ccc;\n            border-radius: 5px;\n            box-sizing: border-box;\n        }\n        input:focus {\n            border-color: #007bff;\n            outline: none;\n        }\n        button {\n            width: 100%;\n            padding: 12px;\n            background-color: #007bff;\n            color: white;\n            font-size: 16px;\n            border: none;\n            border-radius: 5px;\n            cursor: default;\n        }\n        input:disabled, button:disabled { opacity: 1; }\n        input:disabled { background: white; }\n        button:hover {\n            background-color: #0056b3;\n        }\n        @media (max-width: 600px) {\n            .login-container {\n                width: 90%;\n                padding: 20px;\n            }\n        }\n    </style>\n</head>\n<body>\n    <div class="login-container">\n        <h1>云盘登录</h1>\n        <form autocomplete="off" aria-label="静态展示，登录未开放">\n            <div class="input-group">\n                <label for="username">用户名</label>\n                <input disabled type="text" id="username" name="username" pattern="[A-Za-z0-9]{3,}" placeholder="请输入用户名" required>\n            </div>\n            <div class="input-group">\n                <label for="password">密码</label>\n                <input disabled type="password" id="password" name="password" pattern=".{6,}" placeholder="请输入密码" required>\n            </div>\n            <button type="button" disabled>登录</button>\n        </form>\n        <p style="font-size: 12px; color: #888; margin-top: 20px;">© 2024 云盘</p>\n    </div>\n</body>\n</html>'
 """Publish a static page by changing only the website root in the managed vhost."""
 import hashlib,os,re,shutil,subprocess,sys,tempfile
@@ -1526,10 +1877,58 @@ if __name__=='__main__':
 RGRE_SITE
 }
 
+# Exercise the standalone Bash path, built-in templates and v4 pairing in isolation.
+self_test() (
+  local script pair result link
+  local -a common bargs
+  script=$(realpath -- "$0")
+  bash -n "$script"
+  dependencies preview readonly
+  unset RGRE_TEMPLATE_DIR RGRE_WEB_ROOT RGRE_XRAY_ROOT RGRE_NGINX_CONF
+  export RGRE_XRAY_BIN=/dev/null/no-such-binary
+  common=(--dry-run --yes --mode dual)
+  bargs=("--role" B --domain down.example.org --port 9443)
+  result=$(bash "$script" "${common[@]}" --role A --domain up.example.org \
+    --backend origin.example.org --path /test --host cdn.up.example.org)
+  pair=${result##*$'\n'}
+  [[ -n $pair ]] || die 'A 预览缺少配对信息'
+  jq -e '.preview == 1 and .version == 4 and .bridge != .uuid' <<<"$pair" >/dev/null
+  STAGE=$(mktemp -d "${TMPDIR:-/tmp}/rgre-test.XXXXXX")
+  trap 'rm -f -- "$STAGE/preview.json"; rmdir -- "$STAGE"' EXIT
+  printf '%s\n' "$pair" >"$STAGE/preview.json"
+  bargs+=(--pair-file "$STAGE/preview.json")
+  result=$(bash "$script" "${common[@]}" "${bargs[@]}")
+  link=${result##*分享链接：}
+  [[ $link == vless://*@up.example.org:443\?* ]] || die '上行入口不匹配'
+  jq -e '.downloadSettings | .address=="down.example.org" and .port==9443 and
+    .realitySettings.serverName=="down.example.org" and .xhttpSettings.host=="cdn.up.example.org" and
+    .xhttpSettings.path=="/test" and .xhttpSettings.mode=="stream-up"' <<<"$(sed -n '2p' <<<"$result")" >/dev/null
+  result=$(bash "$script" "${common[@]}" "${bargs[@]}" --address 192.0.2.5)
+  jq -e '.downloadSettings.address=="192.0.2.5"' <<<"$(sed -n '2p' <<<"$result")" >/dev/null
+  result=$(bash "$script" "${common[@]}" "${bargs[@]}" --download-address edge.example.org)
+  jq -e '.downloadSettings | .address=="edge.example.org" and .realitySettings.serverName=="down.example.org"' <<<"$(sed -n '2p' <<<"$result")" >/dev/null
+  if bash "$script" "${common[@]}" "${bargs[@]}" --address 192.0.2.5 --download-address edge.example.org >/dev/null 2>&1; then
+    die '地址冲突未被拒绝'
+  fi
+  log '自测通过：B 域名默认值、IP 兼容、独立下行域名、冲突拒绝和上行参数继承。未安装或重启服务。'
+)
+
 case ${1:-} in
+  --self-test)
+    (( $# == 1 )) || die '--self-test 不接受其他参数'
+    self_test
+    ;;
+  --export-client)
+    shift
+    require_root_debian
+    dependencies export readonly
+    lock_config
+    manager export "$@"
+    ;;
   --install-site)
     (( $# == 2 )) || die '用法 --install-site DOMAIN'
     require_root_debian
+    dependencies site readonly
     lock_config
     install_site "$2"
     ;;
@@ -1566,12 +1965,13 @@ case ${1:-} in
     shift
     require_root_debian
     policy=ask
+    case ${1:-} in list|check|export) policy=readonly ;; esac
     for arg in "$@"; do
       case "$arg" in --dry-run|--help|-h) policy=readonly ;; esac
     done
     dependencies peer "$policy"
     lock_config
-    peer_manager "$@"
+    manager peer "$@"
     ;;
   *) main "$@" ;;
 esac
