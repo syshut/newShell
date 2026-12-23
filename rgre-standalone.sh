@@ -3,10 +3,10 @@ set -Eeuo pipefail
 IFS=$'\n\t'
 umask 077
 
-VERSION="5.4.0"
+VERSION="5.5.0"
 DOWNLOAD_ADDRESS="" EXPECT_IP="" KEEP_PREVIEW=0
 SITE=""
-MIRRORS=ask
+MIRRORS=ask CHANNEL_SET=0 CORE_ONLY=0
 CHANNEL=beta OFFLINE=0 IPV4=0 DIRECT=0 UPDATE_CORE=0
 CURL_FAMILY=()
 PEER_NAME=""
@@ -63,7 +63,8 @@ usage() {
   --install-site DOMAIN     仅部署内置静态云盘首页并重载 Nginx
   --site netdisk            正式部署后安装静态云盘首页
   --check-env [--port P] [--backend-port P]  只读检查双机环境，默认 443 和 2023
-  --install-deps [full|peer|network|preview|export|site]  仅补装基础依赖，默认 full
+  --install-deps [full|peer|network|preview|export|site|core|core-local]  仅补装基础依赖，默认 full
+  peer migrate-bridge [--dry-run]        B 迁移旧版 VLESS 出站，在升级内核之前执行
   peer bind --pair-file FILE             B 仅更新桥接 UUID
   peer list | check                     查看 A 的授权或校验配置
   peer add|export|rotate|remove NAME     节点管理，详见 peer --help
@@ -89,16 +90,22 @@ usage() {
   --cf-token TOKEN          兼容旧命令，可能泄露到历史及进程列表，建议交互输入
   --rotate-secrets          明确轮换 UUID、X25519 密钥及 Short ID
   --check-network           检查官方依赖并保留下载缓存（需要 root）
-  --download-only           预下载 GitHub 依赖，不安装
-  --beta | --stable         默认最新测试版，可选正式版
+  --download-only [--core-only]  预下载 GitHub 依赖或只下载内核，不安装
+  --check-update            仅检查内核版本，--offline 时核对已缓存版本
+  --upgrade-core            仅升级已安装的 Xray 内核，备份、验证并重启 xray
+  --rollback-core           恢复匹配本机的上一个内核备份，重启 xray
+  --beta                    默认按发布日期选取可用的正式版或预发布版
+  --stable                  仅选取 GitHub 最新正式版
+  --prerelease-only         仅选取预发布版，等同旧版 --beta
   --offline                 只从本地缓存获取 GitHub 依赖，APT 和证书仍需联网
-  --use-mirrors             允许已验证摘要的发行包经 ghfast.top、gh-proxy.com 回退
+  --use-mirrors             官方直连优先，失败后依次尝试 ghfast.top、gh-proxy.com
+  --prefer-mirrors          发行包优先用 ghfast.top、gh-proxy.com，再回退官方渠道
   --no-mirrors              不询问，只使用官方渠道
   --ipv4                    内置下载器仅使用 IPv4
   --official-online         使用官方安装器在线下载，不复用核心包
-  --update-xray             正式部署时显式更新已有 Xray
+  --update-xray             完整部署中更新 Xray。已有节点只升级内核请用 --upgrade-core
   --tmux                    作为首个参数在 tmux 中执行，需已安装 tmux
-  --dry-run                 临时生成配置和分享链接，默认自动清理，不安装
+  --dry-run                 部署预览，或在 --upgrade-core / --rollback-core 后只校验不替换
   --swap-auto               以物理内存的两倍为总 Swap 目标，仅补足差额
   --skip-packages           不自动安装 apt 依赖
   -y, --yes                 非交互确认
@@ -137,10 +144,23 @@ parse_args() {
       --rotate-secrets) ROTATE_SECRETS=1; shift ;;
       --dry-run) DRY_RUN=1; shift ;;
       --swap-auto) SWAP_AUTO=1; shift ;;
-      --beta) CHANNEL=beta; shift ;;
-      --stable) CHANNEL=stable; shift ;;
-      --use-mirrors) MIRRORS=1; shift ;;
-      --no-mirrors) MIRRORS=0; shift ;;
+      --beta|--stable|--prerelease-only)
+        (( ! CHANNEL_SET )) || die '版本渠道请只选择一个'
+        CHANNEL_SET=1
+        case $1 in
+          --beta) CHANNEL=beta ;;
+          --stable) CHANNEL=stable ;;
+          --prerelease-only) CHANNEL=prerelease ;;
+        esac
+        shift ;;
+      --use-mirrors|--prefer-mirrors|--no-mirrors)
+        [[ $MIRRORS == ask ]] || die '下载策略请只选择一个'
+        case $1 in
+          --use-mirrors) MIRRORS=1 ;;
+          --prefer-mirrors) MIRRORS=prefer ;;
+          --no-mirrors) MIRRORS=0 ;;
+        esac
+        shift ;;
       --offline) OFFLINE=1; shift ;;
       --ipv4) IPV4=1; CURL_FAMILY=(-4); shift ;;
       --official-online) DIRECT=1; shift ;;
@@ -304,6 +324,8 @@ dependencies() {
     peer) items=(python3 openssl flock:util-linux runuser:util-linux) ;;
     site) items=(python3 flock:util-linux) ;;
     export) items=(python3 openssl flock:util-linux) ;;
+    core) items=(python3 flock:util-linux runuser:util-linux curl ca:ca-certificates) ;;
+    core-local) items=(python3 flock:util-linux runuser:util-linux) ;;
     network) items=(flock:util-linux curl tar gzip python3 ca:ca-certificates) ;;
     preview) items=(jq openssl python3) ;;
     full) items=(cmp:diffutils runuser:util-linux flock:util-linux mkswap:util-linux swapon:util-linux ss:iproute2
@@ -415,26 +437,40 @@ download() {
     --retry 5 --retry-all-errors --connect-timeout 15 --max-time 300 --output "$2" "$1"
 }
 
+validate_download_options() {
+  (( ! (OFFLINE && DIRECT) )) || die '--offline 和 --official-online 不能同时使用'
+  if (( OFFLINE || DIRECT )) && [[ $MIRRORS == 1 || $MIRRORS == prefer ]]; then
+    die '镜像选项不能与 --offline 或 --official-online 同用'
+  fi
+  if (( DIRECT )) && [[ $CHANNEL == prerelease ]]; then
+    die '--official-online 不支持严格预发布筛选，请使用内置下载器'
+  fi
+}
+
 choose_mirrors() {
   local answer=''
   if (( OFFLINE || DIRECT )); then
-    [[ $MIRRORS != 1 ]] || die '--use-mirrors 与 --offline 或 --official-online 互斥'
     MIRRORS=0
     return 0
   fi
   if [[ $MIRRORS == ask ]]; then
     MIRRORS=0
     if [[ -t 0 && $ASSUME_YES == 0 ]]; then
-      log 'GitHub 发行包优先直连。备选服务会看到下载地址和来源 IP，文件按官方 SHA256 校验。'
-      read -r -p '直连失败时，是否依次使用 ghfast.top 和 gh-proxy.com？[y/N] ' answer || die '输入中断'
-      if [[ ${answer,,} == y || ${answer,,} == yes ]]; then MIRRORS=1; fi
+      log '镜像仅用于带官方 SHA256 的发行包，会看到来源 IP 和公开链接。版本索引和源码始终走官方渠道。'
+      read -r -p '下载策略 [N 仅官方 / y 官方优先、失败用镜像 / p 镜像优先] 默认 N：' answer || die '输入中断'
+      case ${answer,,} in
+        p|prefer) MIRRORS=prefer ;;
+        y|yes) MIRRORS=1 ;;
+        n|no|'') MIRRORS=0 ;;
+        *) die '未识别的下载策略，请输入 n、y 或 p' ;;
+      esac
     fi
   fi
-  if [[ $MIRRORS == 1 ]]; then
-    log '发行包回退已启用：GitHub → ghfast.top → gh-proxy.com → 官方 API'
-  else
-    log '仅使用官方 GitHub 渠道'
-  fi
+  case $MIRRORS in
+    prefer) log '发行包镜像优先，依次尝试 ghfast.top → gh-proxy.com → GitHub → 官方 API' ;;
+    1) log '发行包官方优先，依次尝试 GitHub → ghfast.top → gh-proxy.com → 官方 API' ;;
+    0) log '仅使用官方 GitHub 渠道' ;;
+  esac
 }
 
 prepare_artifacts() {
@@ -500,111 +536,493 @@ def archive(p,expected):
 
 def corezip(p):
     with zipfile.ZipFile(p) as z:
-        require(z.testzip() is None and 'xray' in z.namelist(),'损坏的 Xray ZIP')
-        require(all(not n.startswith('/') and '..' not in n.split('/') for n in z.namelist()),'bad path')
-        return set(z.namelist())
+        names = z.namelist()
+        require(names.count('xray') == 1 and len(set(names)) == len(names), '内核 ZIP 缺失 xray 或有重名条目')
+        require(all(not n.startswith('/') and '..' not in n.split('/') and '\\' not in n for n in names), 'bad path')
+        require(0 < z.getinfo('xray').file_size <= 256 * 1024 * 1024, '内核大小异常')
+        require(z.testzip() is None, '损坏的 Xray ZIP')
+        return set(names)
 
-def choose(rows,name,beta):
-    if isinstance(rows,dict): rows=[rows]
-    for r in sorted(rows,key=lambda r:r.get('published_at') or '',reverse=True):
-        if r.get('draft') or r.get('prerelease') is not beta: continue
+
+class NoAsset(ValueError):
+    pass
+
+
+def choose(rows, name, beta):
+    """True: prereleases only, False: stable only, None: either."""
+    if isinstance(rows, dict):
+        rows = [rows]
+    for r in sorted(rows, key=lambda r: r.get('published_at') or '', reverse=True):
+        pre = r.get('prerelease')
+        if r.get('draft') or type(pre) is not bool or (beta is not None and pre is not beta):
+            continue
         for a in r['assets']:
-            if a['name']==name:
-                require(re.fullmatch(r'sha256:[a-f0-9]{64}',a.get('digest') or ''),'缺少官方 SHA256')
-                require(re.fullmatch(r'v?[0-9][A-Za-z0-9._-]*',r['tag_name']),'无效版本')
-                return r['tag_name'],a
-    raise ValueError('本页无匹配发行包')
+            if a['name'] == name:
+                require(re.fullmatch(r'sha256:[a-f0-9]{64}', a.get('digest') or ''), '缺少官方 SHA256，拒绝回退旧版本')
+                require(re.fullmatch(r'v?[0-9][A-Za-z0-9._-]*', r['tag_name']), '无效版本')
+                require(type(a['id']) is int and a['id'] > 0, '资产编号无效')
+                return r['tag_name'], a
+    raise NoAsset('本页无匹配发行包')
+
+
+def asset_urls(repo, tag, name, asset_id, mirrors):
+    direct = f'https://github.com/{repo}/releases/download/{tag}/{name}'
+    api = f'https://api.github.com/repos/{repo}/releases/assets/{asset_id}'
+    first = 'https://ghfast.top/' + direct
+    second = 'https://gh-proxy.com/' + direct
+    if mirrors == 'prefer':
+        return [first, second, direct, api, first, second]
+    if mirrors in (True, '1'):
+        return [direct, first, second, api, direct, api]
+    require(mirrors in (False, '0'), '未知下载策略')
+    return [direct, api]
+
 
 def private_directory(d):
-    return not d.is_symlink() and d.is_dir() and d.stat().st_uid==0 and not d.stat().st_mode&0o077
+    return not d.is_symlink() and d.is_dir() and d.stat().st_uid == 0 and not d.stat().st_mode & 0o077
 
-def main(stage,channel,offline,ipv4,kind,root=Path('/var/cache/rgre'),mirrors=False):
-    stage=Path(stage)
-    arch={'x86_64':'64','aarch64':'arm64-v8a','arm64':'arm64-v8a'}[platform.machine()]
-    cache=root/('v52-'+channel+'-'+arch)
-    for d in (cache.parent,cache):
-        if not offline: d.mkdir(mode=0o700,exist_ok=True)
-        require(private_directory(d),'缓存缺失或权限错误 '+str(d))
-    def fetch(name,urls,verify,digest='',resume=False):
-        p=cache/name
-        stamp=cache/(name+'.sha256')
-        require(not p.is_symlink() and not stamp.is_symlink(),'缓存不允许符号链接')
+
+def cached(path):
+    stamp = path.with_name(path.name + '.sha256')
+    return (not path.is_symlink() and not stamp.is_symlink() and path.is_file() and
+            stamp.is_file() and sha(path) == stamp.read_text().strip())
+
+
+def publish(path, data):
+    new = path.with_name(path.name + '.next')
+    require(not new.is_symlink() and not path.is_symlink(), '缓存不允许符号链接')
+    new.write_bytes(data)
+    new.replace(path)
+
+
+def find_release(repo, name, beta, stage, cache, ipv4, offline, reuse=False):
+    # Keep v5.2-v5.4's strict prerelease index intact for offline use.
+    index = repo.split('/')[1] + '.json'
+    saved = cache / ('Xray-core-mixed.json' if beta is None else index)
+    target = stage / index
+    if offline:
+        if beta is None and not saved.exists() and not saved.is_symlink() and not saved.with_suffix('.json.sha256').exists():
+            log('使用旧版 beta 缓存，仅核对已下载的预发布版。联网预下载后可更新选择。')
+            saved, beta = cache / index, True
+        require(cached(saved), '离线索引缺失或校验失败 ' + str(saved))
+        target = saved
+    elif not reuse:
+        for page in range(1, 6):
+            suffix = '/latest' if beta is False else '?per_page=20&page=' + str(page)
+            transfer(['https://api.github.com/repos/' + repo + '/releases' + suffix],
+                     target, ipv4, lambda p: json.loads(p.read_bytes()))
+            rows = json.loads(target.read_bytes())
+            try:
+                choose(rows, name, beta)
+            except NoAsset:
+                if beta is not False and len(rows) == 20 and page < 5:
+                    continue
+                raise NoAsset('未找到本渠道和架构的发行包 ' + name)
+            break
+    rows = json.loads(target.read_bytes())
+    tag, asset = choose(rows, name, beta)
+    row = next(r for r in (rows if isinstance(rows, list) else [rows]) if r['tag_name'] == tag)
+    log(repo, tag, '预发布版' if row['prerelease'] else '正式版', name)
+    return target, saved, tag, asset
+
+
+def main(stage, channel, offline, ipv4, kind, root=Path('/var/cache/rgre'), mirrors=False):
+    if kind == "self-test":
+        asset = dict(name="demo.zip", id=1, digest="sha256:" + "0"*64)
+        rows = [dict(tag_name="v1", published_at="1", prerelease=True, assets=[asset]),
+                dict(tag_name="v2", published_at="2", prerelease=False, assets=[asset])]
+        require(choose(rows, "demo.zip", None)[0] == "v2" and choose(rows, "demo.zip", True)[0] == "v1",
+                "版本渠道自检失败")
+        urls = asset_urls("XTLS/Xray-core", "v2", "demo.zip", 1, "prefer")
+        require([x.split("/")[2] for x in urls[:4]] == ["ghfast.top","gh-proxy.com","github.com","api.github.com"],
+                "镜像顺序自检失败")
+        return
+    stage = Path(stage)
+    arch = {'x86_64':'64', 'aarch64':'arm64-v8a', 'arm64':'arm64-v8a'}[platform.machine()]
+    selector = {'stable': False, 'beta': None, 'prerelease': True}[channel]
+    cache = root / ('v52-' + ('stable' if channel == 'stable' else 'beta') + '-' + arch)
+    if offline or kind != 'check':
+        for d in (cache.parent, cache):
+            if not offline:
+                d.mkdir(mode=0o700, exist_ok=True)
+            require(private_directory(d), '缓存缺失或权限错误 ' + str(d))
+
+    def fetch(name, urls, verify, digest='', resume=False):
+        p = cache / name
+        stamp = cache / (name + '.sha256')
+        require(not p.is_symlink() and not stamp.is_symlink(), '缓存不允许符号链接')
+
         def valid(file):
-            if digest: require(sha(file)==digest,'SHA256 mismatch')
+            if digest:
+                require(sha(file) == digest, 'SHA256 mismatch')
             verify(file)
         try:
-            require(p.is_file() and stamp.is_file() and sha(p)==stamp.read_text().strip(),'cache miss')
+            require(cached(p), 'cache miss')
             valid(p)
-            log('复用',name)
+            log('复用', name)
         except Exception:
-            require(not offline,'离线文件缺失或校验失败 '+name)
-            transfer(urls,p,ipv4,valid,resume)
-            stamp.write_text(sha(p)+'\n')
+            require(not offline, '离线文件缺失或校验失败 ' + name)
+            transfer(urls, p, ipv4, valid, resume)
+            publish(stamp, (sha(p) + '\n').encode())
         return p
-    def source(repo,branch,name,expected):
-        p=fetch(name,['https://codeload.github.com/'+repo+'/tar.gz/refs/heads/'+branch,
-          'https://github.com/'+repo+'/archive/refs/heads/'+branch+'.tar.gz'],lambda p:archive(p,expected))
-        shutil.copyfile(p,stage/name)
-    if kind != 'acme':
-        source('XTLS/Xray-install','main','xray-install.tar.gz',['install-release.sh'])
-        extract_systemd(stage/'xray-install.tar.gz',stage/'install-release.sh')
-    if kind=='official': return
-    if kind!='external': source('acmesh-official/acme.sh','master','acme.tar.gz',['acme.sh','dnsapi/dns_cf.sh'])
-    if kind=='acme': return
-    def release(repo,name,beta=False):
-        base='https://api.github.com/repos/'+repo+'/releases'
-        index=repo.split('/')[1]+'.json'
-        if not offline:
-            for page in range(1,6):
-                url=base+('?per_page=20&page='+str(page) if beta else '/latest')
-                tmp=stage/index
-                transfer([url],tmp,ipv4,lambda p:json.loads(p.read_bytes()))
-                rows=json.loads(tmp.read_bytes())
-                try: choose(rows,name,beta)
-                except ValueError as e:
-                    if beta and str(e)=='本页无匹配发行包' and len(rows)==20 and page<5: continue
-                    raise
-                break
-            target=tmp
-        else:
-            target=cache/index
-            stamp=cache/(index+'.sha256')
-            require(target.is_file() and stamp.is_file() and not target.is_symlink() and not stamp.is_symlink()
-                    and sha(target)==stamp.read_text().strip(),'离线索引缺失或校验失败')
-        tag,a=choose(json.loads(target.read_bytes()),name,beta)
-        log(repo,tag,name)
-        digest=a['digest'][7:]
-        urls=['https://github.com/'+repo+'/releases/download/'+tag+'/'+name,base+'/assets/'+str(int(a['id']))]
-        if mirrors and not offline:
-            direct,api=urls
-            first='https://ghfast.top/'+direct
-            second='https://gh-proxy.com/'+direct
-            urls=[direct,first,second,api,direct,api]
-        p=fetch(digest+'-'+name,urls,corezip if name.endswith('.zip') else lambda p:require(p.stat().st_size>0,'empty'),digest,True)
-        shutil.copyfile(p,stage/name)
-        if not offline:
-            for filename,blob in [(index,tmp.read_bytes()),(index+'.sha256',(sha(tmp)+'\n').encode())]:
-                new=cache/(filename+'.next')
-                require(not new.is_symlink(),'invalid index')
-                new.write_bytes(blob)
-                new.replace(cache/filename)
-        return tag
-    name='Xray-linux-'+arch+'.zip'
-    tag=release('XTLS/Xray-core',name,channel=='beta')
-    (stage/name).replace(stage/'core.zip')
-    (stage/'version').write_text(tag+'\n')
-    members=corezip(stage/'core.zip')
-    for geo,repo in [('geoip.dat','v2fly/geoip'),('geosite.dat','v2fly/domain-list-community')]:
-        if geo not in members:
-            asset='dlc.dat' if geo=='geosite.dat' else geo
-            release(repo,asset)
-            if asset!=geo: (stage/asset).replace(stage/geo)
-    log('缓存目录',cache)
 
-if __name__=='__main__':
-    try: main(sys.argv[1],sys.argv[2],sys.argv[3]=='1',sys.argv[4]=='1',sys.argv[5],mirrors=sys.argv[6]=='1')
-    except Exception as e: sys.exit('依赖准备失败：'+str(e))
+    def source(repo, branch, name, expected):
+        p = fetch(name, ['https://codeload.github.com/' + repo + '/tar.gz/refs/heads/' + branch,
+                         'https://github.com/' + repo + '/archive/refs/heads/' + branch + '.tar.gz'],
+                  lambda p: archive(p, expected))
+        shutil.copyfile(p, stage / name)
+
+    if kind in ('full', 'external', 'official'):
+        source('XTLS/Xray-install', 'main', 'xray-install.tar.gz', ['install-release.sh'])
+        extract_systemd(stage / 'xray-install.tar.gz', stage / 'install-release.sh')
+    if kind in ('full', 'acme'):
+        source('acmesh-official/acme.sh', 'master', 'acme.tar.gz', ['acme.sh','dnsapi/dns_cf.sh'])
+    if kind in ('acme', 'official'):
+        return
+    require(kind in ('check', 'core', 'selected', 'full', 'external'), '未知准备任务')
+
+    def release(repo, name, beta=False, core=False):
+        target, saved, tag, asset = find_release(repo, name, beta, stage, cache, ipv4, offline,
+                                                   reuse=(kind == 'selected'))
+        digest = asset['digest'][7:]
+        if core:
+            version_path = stage / 'version'
+            hash_path = stage / 'core.sha256'
+            if kind == 'selected':
+                require(version_path.read_text().strip() == tag and hash_path.read_text().strip() == digest,
+                        '候选版本已改变，请重新执行')
+            version_path.write_text(tag + '\n')
+            hash_path.write_text(digest + '\n')
+            if kind == 'check' and not offline:
+                return
+        urls = asset_urls(repo, tag, name, asset['id'], False if offline else mirrors)
+        verify = corezip if core else lambda p: require(p.stat().st_size > 0, '空发行包')
+        p = fetch(digest + '-' + name, urls, verify, digest, True)
+        if kind == 'check':
+            return
+        shutil.copyfile(p, stage / ('core.zip' if core else name))
+        if not offline:
+            publish(saved, target.read_bytes())
+            publish(saved.with_name(saved.name + '.sha256'), (sha(target) + '\n').encode())
+
+    release('XTLS/Xray-core', 'Xray-linux-' + arch + '.zip', selector, True)
+    if kind == 'check':
+        return
+    if kind in ('full', 'external'):
+        members = corezip(stage / 'core.zip')
+        for geo, repo in [('geoip.dat','v2fly/geoip'), ('geosite.dat','v2fly/domain-list-community')]:
+            if geo not in members:
+                asset = 'dlc.dat' if geo == 'geosite.dat' else geo
+                release(repo, asset)
+                if asset != geo:
+                    (stage / asset).replace(stage / geo)
+    log('缓存目录', cache)
+
+
+if __name__ == '__main__':
+    try:
+        main(sys.argv[1], sys.argv[2], sys.argv[3] == '1', sys.argv[4] == '1', sys.argv[5], mirrors=sys.argv[6])
+    except Exception as e:
+        sys.exit('依赖准备失败：' + str(e))
 RGRE_DOWNLOADS
+}
+
+core_manager() {
+  python3 -I -X utf8 /dev/fd/3 "$1" "$STAGE" "$XRAY_BIN" "$XRAY_CONFIG_DIR" "$BACKUP_ROOT" "$ASSUME_YES" "$DRY_RUN" 3<<'RGRE_CORE'
+"""Binary-only updates for an existing Debian xray.service with -confdir."""
+import contextlib
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import zipfile
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        h = hashlib.sha256()
+        for buf in iter(lambda: stream.read(1024 * 1024), b""):
+            h.update(buf)
+        return h.hexdigest()
+
+
+def numeric(text):
+    require(re.fullmatch(r"v?\d+(?:\.\d+){2,3}", text), "无法可靠比较版本 " + text)
+    parts = [int(n) for n in text.lstrip("v").split(".")]
+    return tuple(parts + [0] * (4 - len(parts)))
+
+
+def run(*args, wait=45):
+    return subprocess.check_output(args, text=True, timeout=wait).strip()
+
+
+def version(binary, prefix=()):
+    first = run(*prefix, str(binary), "version", wait=12).splitlines()
+    match = first and re.match(r"^Xray\s+(\S+)", first[0])
+    require(match, "无法读取 Xray 版本")
+    value = match[1]
+    numeric(value)
+    return value
+
+
+def trusted_path(path):
+    require(path.is_absolute() and ".." not in path.parts, "仅支持绝对路径")
+    for item in (path, *path.parents):
+        if item.is_symlink():
+            raise ValueError("拒绝符号链接 " + str(item))
+        if item.exists():
+            st = item.stat()
+            require(st.st_uid == 0 and not st.st_mode & 0o022, "需要 root 持有且不可由组或其他用户写入 " + str(item))
+
+
+def check_binary(path):
+    trusted_path(path)
+    require(path.is_file() and os.access(path, os.X_OK), "未安装可执行的 Xray 内核")
+    st = path.stat()
+    require(st.st_nlink == 1 and not st.st_mode & 0o7000, "不支持硬链接或特殊权限的内核")
+    require(not set(os.listxattr(path)).intersection({"security.capability", "system.posix_acl_access"}),
+            "现有内核设置了文件能力或 ACL，请人工核对权限，未替换")
+    return st
+
+
+def plan(stage, binary, upgrade):
+    target = (stage / "version").read_text().strip()
+    goal = numeric(target)
+    if not binary.exists():
+        require(not upgrade, "Xray 尚未安装，不能单独升级")
+        print("本机未安装 Xray，候选版本", target)
+        return
+    check_binary(binary)
+    old = version(binary)
+    print("当前内核", old, "候选版本", target, flush=True)
+    before = numeric(old)
+    if goal == before:
+        print("版本相同，不替换内核，不重启服务")
+    elif goal < before:
+        require(not upgrade, "候选版本低于已安装版本，禁止自动降级")
+        print("候选版本更旧，无需更新")
+    else:
+        print("可升级到", target)
+        if upgrade:
+            (stage / "newer").write_text(digest(binary))
+
+
+def service_info(binary, conf, allow_failed=False):
+    trusted_path(conf)
+    require(conf.is_dir(), "缺少 Xray 配置目录")
+    keys = ("ExecStart", "User", "Group", "ActiveState", "MainPID")
+    raw = run("systemctl", "show", "xray.service", *["--property=" + k for k in keys])
+    values = dict(line.split("=", 1) for line in raw.splitlines() if "=" in line)
+    match = re.findall(r"argv\[\]=([^;]+);", values["ExecStart"])
+    expected = re.escape(str(binary)) + r"\s+run\s+--?confdir(?:=|\s+)" + re.escape(str(conf)) + "/?"
+    require(len(match) == 1 and re.fullmatch(expected, match[0].strip()),
+            "仅支持当前 xray.service 使用同一路径的 run -confdir 启动，未修改")
+    user = values["User"] or "root"
+    group = values["Group"] or run("id", "-gn", user)
+    require((user, group) in {("root","root"), ("xray","xray")}, "不支持当前服务身份")
+    if values["ActiveState"] == "active":
+        pid = int(values["MainPID"])
+        require(pid > 1 and os.path.samefile(binary, f"/proc/{pid}/exe"),
+                "运行中的内核与磁盘文件不同，请先核对")
+    else:
+        require(allow_failed and values["ActiveState"] == "failed", "xray.service 未运行")
+        pid = 0
+    return ("runuser", "-u", user, "-g", group, "--"), pid
+
+
+def restart(binary, conf):
+    run("systemctl", "restart", "xray.service", wait=120)
+    time.sleep(1)
+    _, pid = service_info(binary, conf)
+    time.sleep(2)
+    require(service_info(binary, conf)[1] == pid, "服务发生重复重启")
+
+
+def copy_sync(stream, dest, mode, gid=None):
+    with dest.open("xb") as out:
+        shutil.copyfileobj(stream, out, 1024 * 1024)
+        out.flush()
+        if gid is not None:
+            os.fchown(out.fileno(), 0, gid)
+        os.fchmod(out.fileno(), mode)
+        os.fsync(out.fileno())
+
+
+def sync_dir(directory):
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def adjacent(binary, attrs, stream):
+    # Write an executable on the same filesystem. No live path changes before validation.
+    with tempfile.TemporaryDirectory(dir=binary.parent, prefix=".rgre-") as tmp:
+        folder = Path(tmp)
+        path = folder / "xray"
+        copy_sync(stream, path, stat.S_IMODE(attrs.st_mode), attrs.st_gid)
+        folder.chmod(0o711)
+        yield path
+
+
+def manifest(folder):
+    data = json.loads((folder / "manifest.json").read_bytes())
+    require(data.get("format") == 1, "备份格式无效")
+    return data
+
+
+def backup(root, binary, before, after, old, new):
+    trusted_path(root)
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    folder = Path(tempfile.mkdtemp(prefix=time.strftime("%Y%m%dT%H%M%SZ-", time.gmtime()), dir=root))
+    path = folder / "previous.bin"
+    with binary.open("rb") as f:
+        copy_sync(f, path, 0o600)
+    require(digest(path) == before, "备份校验失败")
+    meta = dict(format=1, path=str(binary), before=before, after=after, old=old,
+                new=new, timestamp=time.time_ns())
+    with (folder / "manifest.tmp").open("x") as f:
+        json.dump(meta, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(folder / "manifest.tmp", folder / "manifest.json")
+    sync_dir(folder)
+    sync_dir(root)
+    print("已备份内核", folder, flush=True)
+    return folder
+
+
+def previous(root, binary, current):
+    trusted_path(root)
+    choices = []
+    if root.is_dir():
+        for folder in root.iterdir():
+            if folder.is_symlink() or not folder.is_dir() or not (folder / "manifest.json").is_file():
+                continue
+            trusted_path(folder / "manifest.json")
+            m = manifest(folder)
+            if m["path"] == str(binary) and m["after"] == current and numeric(m["old"]) < numeric(m["new"]):
+                choices.append((m["timestamp"], folder, m))
+    require(choices, "没有与当前内核摘要匹配的升级备份，未替换")
+    _, folder, m = max(choices)
+    path = folder / "previous.bin"
+    trusted_path(path)
+    require(path.is_file() and digest(path) == m["before"], "旧内核备份校验失败")
+    return path, m
+
+
+@contextlib.contextmanager
+def payload(stage, root, binary, attrs, before, rollback):
+    if rollback:
+        path, meta = previous(root, binary, before)
+        with path.open("rb") as data, adjacent(binary, attrs, data) as candidate:
+            require(digest(candidate) == meta["before"], "回滚源已变化")
+            yield candidate, meta["old"]
+    else:
+        archive = stage / "core.zip"
+        require((stage / "newer").read_text().strip() == before, "检查后内核发生变化")
+        require(digest(archive) == (stage / "core.sha256").read_text().strip(), "内核 ZIP 摘要不匹配")
+        with zipfile.ZipFile(archive) as z:
+            require(z.namelist().count("xray") == 1 and 0 < z.getinfo("xray").file_size <= 256 * 1024 * 1024,
+                    "无效内核 ZIP")
+            with z.open("xray") as data, adjacent(binary, attrs, data) as candidate:
+                yield candidate, (stage / "version").read_text().strip()
+
+
+def activate(binary, candidate, restore, conf, before, after):
+    require(digest(binary) == before and digest(candidate) == after and digest(restore) == before,
+            "替换前发现文件变化，已中止")
+    try:
+        os.replace(candidate, binary)
+        sync_dir(binary.parent)
+        restart(binary, conf)
+        require(digest(binary) == after, "服务启动后内核摘要变化")
+    except BaseException as error:
+        if candidate.exists():
+            raise  # Replacement itself failed, so there is nothing to undo.
+        with contextlib.suppress(OSError):
+            print("新内核未通过服务检查，正在恢复操作前的内核", file=sys.stderr, flush=True)
+        try:
+            os.replace(restore, binary)
+            sync_dir(binary.parent)
+            restart(binary, conf)
+            require(digest(binary) == before, "恢复后摘要不符")
+        except BaseException as recovery:
+            raise RuntimeError("自动恢复失败，请核对备份与 systemctl status xray：" + str(recovery)) from error
+        raise RuntimeError("已恢复原内核并验证服务。首次失败原因：" + str(error)) from error
+
+
+def apply(stage, binary, conf, root, yes, rollback=False, preview=False):
+    attrs = check_binary(binary)
+    prefix, pid = service_info(binary, conf, rollback)
+    before = digest(binary)
+    old = version(binary, prefix)
+    with payload(stage, root, binary, attrs, before, rollback) as (candidate, expected):
+        new = version(candidate, prefix)
+        require(numeric(new) == numeric(expected), "候选内核与发布或备份版本不符")
+        if not rollback:
+            require(numeric(new) > numeric(old), "禁止重复安装或自动降级")
+        after = digest(candidate)
+        try:
+            run(*prefix, str(candidate), "run", "-test", "-confdir", str(conf))
+        except subprocess.CalledProcessError as e:
+            if e.output:
+                print(e.output[-1600:], file=sys.stderr)
+            hint = "。旧版 B 若报 settings.vnext，请先执行 peer migrate-bridge --dry-run" if "vnext" in (e.output or "") else ""
+            raise ValueError("候选内核无法加载已有配置，未替换" + hint) from e
+        print("候选内核配置预检通过", old, "→", new, flush=True)
+        if preview:
+            print("内核预检完成，未替换、未重启")
+            return
+        if not yes:
+            require(sys.stdin.isatty(), "需要交互确认，自动化请显式传入 --yes")
+            require(input("将仅替换 Xray 内核并重启 xray，连接会短暂中断。继续 [y/N] ").strip().lower() in ("y","yes"),
+                    "已取消，未替换")
+        require(service_info(binary, conf, rollback) == (prefix, pid), "服务状态已改变")
+        folder = backup(root, binary, before, after, old, new)
+        # Pre-stage recovery before the commit, even when /var/backups is on another filesystem.
+        with (folder / "previous.bin").open("rb") as data, adjacent(binary, attrs, data) as restore:
+            activate(binary, candidate, restore, conf, before, after)
+    print("内核回滚成功" if rollback else "内核升级成功", new, "xray.service 运行正常")
+
+
+def main(action, stage, binary, conf, backups, yes, preview):
+    if action == "self-test":
+        require(numeric("v26.12.22") > numeric("26.9.30"), "版本比较失败")
+        return
+    stage, binary, conf = map(Path, (stage, binary, conf))
+    if action in ("check", "plan"):
+        plan(stage, binary, action == "plan")
+        return
+    require(action in ("upgrade", "rollback"), "未知内核操作")
+    # Do not stop a binary switch merely because the SSH client disconnects.
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    apply(stage, binary, conf, Path(backups) / "core", yes == "1", action == "rollback", preview == "1")
+
+
+if __name__ == "__main__":
+    try:
+        main(*sys.argv[1:])
+    except (Exception, KeyboardInterrupt) as e:
+        sys.exit("内核操作停止：" + str(e))
+RGRE_CORE
 }
 
 fetch_xray_installer() {
@@ -649,7 +1067,7 @@ install_xray_if_needed() {
   local kind=full installer="$STAGE/install-release.sh" current expected
   local -a options=()
   if [[ -x "$XRAY_BIN" && $UPDATE_CORE == 0 ]]; then
-    log '复用已有 Xray，如需更新请显式使用 --update-xray'
+    log '复用已有 Xray，单独升级请执行 --upgrade-core'
     if [[ $MODE == own && ! -x $ACME_HOME/acme.sh && ( ! -s $SSL_DIR/$DOMAIN.fullchain.cer || ! -s $SSL_DIR/$DOMAIN.key ) ]]; then prepare_artifacts acme; fi
     return
   fi
@@ -965,27 +1383,80 @@ configure_swap() (
   printf '\n%s none swap sw 0 0\n' "$file" >> /etc/fstab || die "Swap 已启用，写入 fstab 失败"
 )
 
-main() {
-  if [[ ${1:-} == --check-network || ${1:-} == --download-only ]]; then
-    local task=$1 arg
-    shift
-    for arg in "$@"; do
-      case "$arg" in --ipv4|--beta|--stable|--offline|--use-mirrors|--no-mirrors) ;; *) die "预下载参数错误 $arg" ;; esac
-    done
-    parse_args "$@"
-    require_root_debian
-    choose_mirrors
+maintenance() {
+  local task=$1 arg
+  shift
+  local -a opts=()
+  for arg in "$@"; do
+    case $arg in
+      --core-only)
+        [[ $task == --download-only ]] || die '--core-only 仅供 --download-only 使用'
+        CORE_ONLY=1
+        continue ;;
+      --dry-run|-y|--yes)
+        [[ $task == --upgrade-core || $task == --rollback-core ]] || die "不支持参数 $arg" ;;
+      --ipv4|--beta|--stable|--prerelease-only|--offline)
+        [[ $task != --rollback-core ]] || die '回滚只接受 --yes 或 --dry-run' ;;
+      --use-mirrors|--prefer-mirrors|--no-mirrors)
+        [[ $task != --check-update && $task != --rollback-core ]] || die '检查版本和回滚均不使用镜像参数' ;;
+      *) die "$task 不支持参数 $arg" ;;
+    esac
+    opts+=("$arg")
+  done
+  parse_args "${opts[@]}"
+  (( ! (DRY_RUN && ASSUME_YES) )) || die '维护任务请勿同时指定 --dry-run 和 --yes'
+  validate_download_options
+  require_root_debian
+  if [[ $task == --check-network || ( $task == --download-only && $CORE_ONLY == 0 ) ]]; then
     dependencies network readonly
     lock_config
+    choose_mirrors
     check_network "$task"
-    return
+    return 0
   fi
+  if [[ $task == --rollback-core || $OFFLINE == 1 ]]; then
+    dependencies core-local readonly
+  else
+    dependencies core readonly
+  fi
+  lock_config
+  STAGE=$(mktemp -d "${TMPDIR:-/tmp}/rgre-core.XXXXXX")
+  case $task in
+    --download-only)
+      choose_mirrors
+      prepare_artifacts core
+      log '内核预下载完成，未安装。此缓存仅保证可用于 --upgrade-core' ;;
+    --check-update)
+      MIRRORS=0
+      if (( OFFLINE )); then log '正在检查缓存，无法判断远端有无更新'; fi
+      prepare_artifacts check
+      core_manager check ;;
+    --upgrade-core)
+      choose_mirrors
+      prepare_artifacts check
+      core_manager plan
+      if [[ -s $STAGE/newer ]]; then
+        prepare_artifacts selected
+        trap '' HUP
+        core_manager upgrade
+      fi ;;
+    --rollback-core)
+      trap '' HUP
+      core_manager rollback ;;
+  esac
+}
+
+main() {
+  case ${1:-} in
+    --download-only|--check-network|--check-update|--upgrade-core|--rollback-core)
+      maintenance "$@"
+      return 0 ;;
+  esac
   SWAP_AUTO=0
   parse_args "$@"
   [[ $WEB_ROOT =~ ^/[A-Za-z0-9_./-]+$ && $WEB_ROOT != *"/../"* ]] || die "无效的静态网站目录"
   (( ! KEEP_PREVIEW || DRY_RUN )) || die '--keep-preview 仅配合 --dry-run'
-  (( ! (OFFLINE && DIRECT) )) || die '--offline 和 --official-online 不能同时使用'
-  if [[ $MIRRORS == 1 ]] && (( OFFLINE || DIRECT )); then die '镜像参数与离线或官方在线模式冲突'; fi
+  validate_download_options
   if ((DRY_RUN)); then
     dependencies preview readonly
   else
@@ -1314,8 +1785,7 @@ elif $role=="B" and $pair.version==4 and $pair.backendPort==$port then
   .routing.rules = ([{inboundTag:["bridge-in"],outboundTag:"bridge-to-a"}]+
     .routing.rules+[{network:"tcp,udp",outboundTag:"direct"}]) |
   .outbounds += [{tag:"bridge-to-a",protocol:"vless",
-    settings:{vnext:[{address:$pair.backend,port:$pair.port,
-      users:[{id:$pair.bridge,encryption:"none"}]}]},
+    settings:{address:$pair.backend,port:$pair.port,id:$pair.bridge,encryption:"none"},
     streamSettings:{network:"raw",security:"reality",realitySettings:{
       serverName:$pair.domain,password:$pair.publicKey,shortId:$pair.sid,fingerprint:"chrome"}}}]
 else error("invalid role or pair") end
@@ -1514,11 +1984,40 @@ def bridge_user(data,pair):
     require(incoming['listen']=='127.0.0.1' and incoming['port']==pair['backendPort']==incoming['settings']['port'],"后端端口不同")
     out=unique(o for o in data['outbounds'] if o.get('tag')=='bridge-to-a')
     require(out['protocol']=='vless' and out['streamSettings']['security']=='reality',"非预期协议")
-    dest=unique(out['settings']['vnext'])
+    settings=out['settings']
+    if 'vnext' in settings:
+        require(set(settings)=={'vnext'},'不支持混合的桥接配置')
+        dest=unique(settings['vnext'])
+    else:
+        dest=settings
     r=out['streamSettings']['realitySettings']
     require((dest['address'],dest['port'],r['serverName'],r.get('password',r.get('publicKey')),r['shortId'])==
             (pair['backend'],pair['port'],pair['domain'],pair['publicKey'],pair['sid']),"A 的目标或密钥与 B 的桥接配置不一致，请核对配对文件")
-    return unique(dest["users"])
+    return unique(dest["users"]) if 'vnext' in settings else dest
+
+
+def migrate_bridge(data):
+    incoming=unique(i for i in data['inbounds'] if i.get('tag')=='bridge-in')
+    require(incoming.get('listen')=='127.0.0.1' and incoming['settings'].get('address')=='127.0.0.1'
+            and incoming['port']==incoming['settings']['port'] and incoming['settings'].get('network')=='tcp',
+            '无法确认 B 的回环入口')
+    out=unique(o for o in data['outbounds'] if o.get('tag')=='bridge-to-a')
+    require(out.get('protocol')=='vless' and out['streamSettings'].get('security')=='reality',
+            '仅支持 B 的 VLESS + REALITY 桥接')
+    settings=out['settings']
+    if 'vnext' not in settings:
+        require({'address','port','id','encryption'}<=set(settings),'无法识别当前桥接格式')
+        return False
+    require(set(settings)=={'vnext'} and isinstance(settings['vnext'],list),'不迁移自定义桥接字段')
+    dest=unique(settings['vnext'])
+    require(set(dest)=={'address','port','users'} and isinstance(dest['users'],list),'不迁移自定义目的端字段')
+    user=unique(dest['users'])
+    require(set(user)=={'id','encryption'} and user['encryption']=='none','不迁移自定义用户字段')
+    require(isinstance(user['id'],str) and isinstance(dest['address'],str) and dest['address']
+            and type(dest['port']) is int and 1<=dest['port']<=65535,'桥接参数无效')
+    uuid.UUID(user['id'])
+    out['settings']=dict(address=dest['address'],port=dest['port'],id=user['id'],encryption=user['encryption'])
+    return True
 
 
 def bind(data,pair):
@@ -1554,7 +2053,7 @@ def read_pair(path):
 
 def main():
     ap=argparse.ArgumentParser(prog='rgre.sh peer',allow_abbrev=False)
-    ap.add_argument('op',choices=['bind','list','add','remove','rotate','export','check'])
+    ap.add_argument('op',choices=['bind','migrate-bridge','list','add','remove','rotate','export','check'])
     ap.add_argument('--pair-file',type=Path)
     ap.add_argument('name',nargs='?',type=str.lower)
     for key in ['backend','host','address']:
@@ -1563,11 +2062,15 @@ def main():
     ap.add_argument('-y','--yes',action='store_true')
     a=ap.parse_args()
     require(bool(a.pair_file)==(a.op=='bind'),'只有 bind 必须传 --pair-file')
-    require((a.op in ['bind','list','check'])==(a.name is None),'请核对节点名是否需要')
-    require(not (a.op in ('list','check','bind','remove') and any([a.backend,a.host,a.address])),"该命令不接受上行地址选项")
+    require((a.op in ['bind','migrate-bridge','list','check'])==(a.name is None),'请核对节点名是否需要')
+    require(not (a.op in ('list','check','bind','migrate-bridge','remove') and any([a.backend,a.host,a.address])),"该命令不接受上行地址选项")
     data,paths=load_config(CONF)
-    if a.op=='bind':
-        bind(data,read_pair(a.pair_file))
+    if a.op in ('bind','migrate-bridge'):
+        if a.op=='bind':
+            bind(data,read_pair(a.pair_file))
+        elif not migrate_bridge(data):
+            print('B 桥接已使用扁平格式，无需变更或重启',file=sys.stderr)
+            return
         apply_changes(a,paths,{CONF/'outbounds.json':dump({'outbounds':data['outbounds']})})
         return
     up=Uplink(data)
@@ -1884,6 +2387,9 @@ self_test() (
   script=$(realpath -- "$0")
   bash -n "$script"
   dependencies preview readonly
+  prepare_artifacts self-test
+  core_manager self-test
+  log '下载策略、渠道筛选与版本比较自测通过'
   unset RGRE_TEMPLATE_DIR RGRE_WEB_ROOT RGRE_XRAY_ROOT RGRE_NGINX_CONF
   export RGRE_XRAY_BIN=/dev/null/no-such-binary
   common=(--dry-run --yes --mode dual)
