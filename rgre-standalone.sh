@@ -4,7 +4,7 @@ IFS=$'\n\t'
 umask 077
 
 # Base: rgre 5.6.0 (5.5.0 lineage)
-VERSION="5.7.1"
+VERSION="5.7.2"
 DOWNLOAD_ADDRESS="" EXPECT_IP=""
 MIRRORS=ask CHANNEL_SET=0 CHANNEL=beta OFFLINE=0 IPV4=0
 CURL_FAMILY=()
@@ -1869,7 +1869,7 @@ def make_client(data, address, remarks, *, pair=None, mode="own", host=None,
                                 spiderX="", fingerprint="chrome"),
         "xhttpSettings": dict(path=path, host=host, mode="stream-up")}}
     security = "tls" if mode == "own" else "reality"
-    args = dict(encryption="none", security=security, sni=sni, fp="chrome",
+    args = dict(encryption="none", security=security, sni=sni, fp="firefox",
                 type="xhttp", host=host, path=path, mode="packet-up", extra=compact(extra))
     if security == "tls":
         args["alpn"] = "h3,h2"
